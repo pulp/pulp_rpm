@@ -43,6 +43,7 @@ from pulp_rpm.app.serializers import (
     UlnRemoteSerializer,
 )
 from pulp_rpm.app.serializers.repository import OsvConfigSerializer
+from pulp_rpm.app.tasks.copy import normalize_dependency_config
 from pulp_rpm.app.tasks.signing import signed_add_and_remove
 from pulp_rpm.app.vuln_report import generate_vuln_report_payloads
 
@@ -761,6 +762,10 @@ class CopyViewSet(viewsets.ViewSet):
         config, shared_repos, exclusive_repos = self._process_config(config)
         if dependency_solving:
             self._validate_shared_dest_base_versions(config)
+            try:
+                config = normalize_dependency_config(config)
+            except ValueError as exc:
+                raise DRFValidationError(detail=str(exc))
         async_result = dispatch(
             tasks.copy_content,
             shared_resources=shared_repos,

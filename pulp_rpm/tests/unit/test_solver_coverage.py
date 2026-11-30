@@ -6,6 +6,7 @@ Adding a transition or dimension value without coverage breaks the meta-tests be
 """
 
 from pulp_rpm.tests.unit import (
+    test_copy_config,
     test_depsolving,
     test_rich_dependencies,
     test_sql_utils,
@@ -15,10 +16,15 @@ UNIT_MODULES = {
     "test_depsolving": test_depsolving,
     "test_rich_dependencies": test_rich_dependencies,
     "test_sql_utils": test_sql_utils,
+    "test_copy_config": test_copy_config,
 }
 
 # unit-test module: {transition id: covering test}
 TRANSITIONS = {
+    "test_copy_config": {
+        "duplicate-source-merge": "test_entries_differing_only_in_selection_merge_into_one",
+        "duplicate-source-reject": "test_a_source_paired_with_two_destinations_is_rejected",
+    },
     "test_depsolving": {
         "lazy-completes": "test_lazy_loading_fetches_dependencies_on_demand",
         "lazy-parity-multilib": "test_lazy_matches_full_for_multilib_selections",
@@ -130,6 +136,14 @@ DIMENSIONS = {
     },
     "config": {
         "single-source": ("test_depsolving", "test_lazy_loading_fetches_dependencies_on_demand"),
+        "duplicate-source-merged": (
+            "test_copy_config",
+            "test_entries_differing_only_in_selection_merge_into_one",
+        ),
+        "duplicate-source-rejected": (
+            "test_copy_config",
+            "test_a_source_paired_with_two_destinations_is_rejected",
+        ),
         "multi-source": ("external", "functional test_copy_multiple_sources_to_*"),
         "explicit-dest-base-version": (
             "external",

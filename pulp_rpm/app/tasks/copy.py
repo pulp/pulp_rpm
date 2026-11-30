@@ -25,6 +25,38 @@ from pulp_rpm.app.sql_utils import annotate_with_age, get_content_in_repoversion
 logger = logging.getLogger(__name__)
 
 
+def normalize_dependency_config(config):
+    """Merge entries that differ only in their content selection.
+
+    Dependency solving maps each source repository version to exactly one destination, so
+    entries sharing a source, destination and base version are one entry with the union of
+    their selections. A source mapped to more than one destination is rejected.
+    """
+    merged = {}
+    order = []
+    for entry in config:
+        key = (entry["source_repo_version"], entry["dest_repo"], entry.get("dest_base_version"))
+        if key not in merged:
+            merged[key] = dict(entry)
+            order.append(key)
+            continue
+        target = merged[key]
+        if target.get("content") is None or entry.get("content") is None:
+            target["content"] = None
+        else:
+            target["content"] = list(dict.fromkeys(target["content"] + entry["content"]))
+
+    destinations = {}
+    for source_repo_version, dest_repo, dest_base_version in merged:
+        destinations.setdefault(source_repo_version, set()).add((dest_repo, dest_base_version))
+    if any(len(found) > 1 for found in destinations.values()):
+        raise ValueError(
+            "When dependency_solving is enabled, all config entries with the same "
+            "source_repo_version must target the same dest_repo and dest_base_version."
+        )
+    return [merged[key] for key in order]
+
+
 def _process_entry(entry):
     """Resolve one copy config entry into its source, destination and selection."""
     source_repo_version = RepositoryVersion.objects.get(pk=entry["source_repo_version"])
@@ -331,6 +363,7 @@ def copy_content(config, dependency_solving, dependency_upgrade=False):
         # Dependency Solving Branch
         # =========================
 
+        config = normalize_dependency_config(config)
         solve_lazily = settings.SOLVER_LAZY_LOADING
         content_to_copy, repo_mapping, libsolv_repo_names, base_versions = _resolve(
             config,
