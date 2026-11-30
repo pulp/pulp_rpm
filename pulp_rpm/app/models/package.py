@@ -3,6 +3,7 @@ from logging import getLogger
 import createrepo_c as cr
 from django.conf import settings
 from django.contrib.postgres.fields import ArrayField
+from django.contrib.postgres.indexes import GinIndex
 from django.db import models
 
 from pulpcore.plugin.models import Content
@@ -321,6 +322,11 @@ class Package(Content):
         )
         indexes = [
             models.Index(fields=["name", "arch", "evr"]),
+            GinIndex(
+                fields=["provides"],
+                name="rpm_package_provides_gin",
+                opclasses=["jsonb_path_ops"],
+            ),
         ]
         permissions = [
             ("upload_rpm_packages", "Can upload RPM packages using synchronous API."),
