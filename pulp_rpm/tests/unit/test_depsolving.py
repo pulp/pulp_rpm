@@ -14,7 +14,7 @@ from pulp_rpm.app.depsolving import (
     ModuleUnit,
     PackageUnit,
     SolvPolicy,
-    fetchable_capability,
+    dependency_capabilities,
 )
 from pulp_rpm.app.models import RpmRepository
 from pulp_rpm.app.tasks.copy import _resolve, copy_content
@@ -40,6 +40,11 @@ def _queries(recorder):
 
 def _new_dest_repo():
     return RpmRepository.objects.create(name=str(uuid.uuid4()))
+
+
+def _unlimited_budget():
+    """Let a closure-mechanism test run lazily on a fixture too small for the cost planner."""
+    return mock.patch.object(DependencyResolver, "_full_load_units", return_value=None)
 
 
 def _copy_one_package_with_solving(package_count):
@@ -184,6 +189,105 @@ def test_repeated_repository_versions_load_once():
 
 
 @pytest.mark.django_db
+def test_selected_module_artifacts_reads_only_the_selected_modules():
+    """The artifact lookup must select the chosen modules in SQL, not scan every module row."""
+    prefix = uuid.uuid4().hex
+    with RepoContentFactory(repo_name=f"module-artifacts-{prefix}") as repo:
+        _, (selected_pk, _) = repo.add_modulemds(
+            [f"{prefix}-selected", f"{prefix}-other"],
+            metadata={
+                f"{prefix}-selected": {"artifacts": [f"{prefix}-selected-1:1.0-1.noarch"]},
+                f"{prefix}-other": {"artifacts": [f"{prefix}-other-1:1.0-1.noarch"]},
+            },
+        )
+    source = RepositoryVersionSource(repo.version, SourceMode.SELECTION, [selected_pk])
+
+    recorder = QueryRecorder()
+    with recorder:
+        artifacts = source.selected_module_artifacts()
+
+    assert artifacts == {f"{prefix}-selected-1:1.0-1.noarch"}
+    (module_query,) = recorder.get_queries(lambda query: "rpm_modulemd" in query.sql)
+    # Three bind the version scope; the fourth is the selected module, so no other row is read.
+    assert module_query.num_params == 4
+
+
+@pytest.mark.django_db
+def test_batched_provider_lookup_answers_a_capability_batch_with_one_query():
+    """A source resolves a whole capability batch by name and provides in one query."""
+    prefix = uuid.uuid4().hex
+    named, provider = f"{prefix}-named", f"{prefix}-provider"
+    cap = f"{prefix}-cap"
+    metadata = {provider: {"provides": [[cap, "EQ", "0", "1.0", "1", False]]}}
+    with RepoContentFactory(repo_name=f"batch-{prefix}") as repo:
+        named_pk, provider_pk = repo.add_packages([named, provider], metadata=metadata)
+    source = RepositoryVersionSource(repo.version, SourceMode.SELECTION, [named_pk])
+
+    recorder = QueryRecorder()
+    with recorder:
+        units = source.providers([named, cap, f"{prefix}-missing"])
+
+    assert {unit.pk for unit in units} == {named_pk, provider_pk}
+    lookups = recorder.get_queries(lambda query: "?|" in query.sql)
+    assert len(lookups) == 1
+
+
+@pytest.mark.django_db
+def test_batched_provider_lookup_discards_packages_outside_the_version():
+    """The domain-wide batch still only exposes units the version holds."""
+    prefix = uuid.uuid4().hex
+    cap = f"{prefix}-cap"
+    inside, outside = f"{prefix}-inside", f"{prefix}-outside"
+    metadata = {
+        name: {"provides": [[cap, "EQ", "0", "1.0", "1", False]]} for name in (inside, outside)
+    }
+    with RepoContentFactory(repo_name=f"batch-scope-a-{prefix}") as repo:
+        inside_pk = repo.add_packages([inside], metadata=metadata)[0]
+    with RepoContentFactory(repo_name=f"batch-scope-b-{prefix}") as other:
+        other.add_packages([outside], metadata=metadata)
+    source = RepositoryVersionSource(repo.version, SourceMode.SELECTION, [inside_pk])
+
+    assert {unit.pk for unit in source.providers([cap])} == {inside_pk}
+
+
+@pytest.mark.django_db
+def test_batched_path_provider_uses_the_provides_arm():
+    """A path capability provided by a package is found through the batched provides lookup."""
+    prefix = uuid.uuid4().hex
+    provider = f"{prefix}-provider"
+    path = f"/usr/bin/{prefix}-tool"
+    metadata = {provider: {"provides": [[path, "EQ", "", "", "", False]]}}
+    with RepoContentFactory(repo_name=f"batch-path-{prefix}") as repo:
+        (provider_pk,) = repo.add_packages([provider], metadata=metadata)
+    source = RepositoryVersionSource(repo.version, SourceMode.SELECTION, [provider_pk])
+
+    assert {unit.pk for unit in source.providers([path])} == {provider_pk}
+
+
+@pytest.mark.django_db
+def test_path_providers_share_one_file_scan():
+    """Every path capability of a lookup is answered by the same file scan."""
+    prefix = uuid.uuid4().hex
+    first, second = f"{prefix}-first", f"{prefix}-second"
+    path_a, path_b = f"/usr/bin/{prefix}-a", f"/usr/bin/{prefix}-b"
+    metadata = {
+        first: {"files": [[None, "/usr/bin/", f"{prefix}-a"]]},
+        second: {"files": [[None, "/usr/bin/", f"{prefix}-b"]]},
+    }
+    with RepoContentFactory(repo_name=f"batch-files-{prefix}") as repo:
+        first_pk, second_pk = repo.add_packages([first, second], metadata=metadata)
+    source = RepositoryVersionSource(repo.version, SourceMode.SELECTION, [first_pk])
+
+    recorder = QueryRecorder()
+    with recorder:
+        units = source.providers([path_a, path_b])
+
+    assert {unit.pk for unit in units} == {first_pk, second_pk}
+    scans = recorder.get_queries(lambda query: "jsonb_array_elements" in query.sql)
+    assert len(scans) == 1
+
+
+@pytest.mark.django_db
 def test_lazy_loading_fetches_dependencies_on_demand():
     """A selective copy loads only the selection and adds missing providers on demand."""
     prefix = uuid.uuid4().hex
@@ -289,9 +393,14 @@ def test_lazy_matches_full_for_multilib_selections():
         _selection_config(source_version, root_pk, full_dest, full_dest.latest_version()),
         lazy=False,
     )
-    with mock.patch.object(
-        DependencyResolver, "resolve", autospec=True, wraps=DependencyResolver.resolve
-    ) as resolve:
+    with (
+        # This fixture is too small for the cost planner to prefer lazy; the test covers the
+        # closure mechanism, so give the attempt an unlimited budget.
+        mock.patch.object(DependencyResolver, "_full_load_units", return_value=None),
+        mock.patch.object(
+            DependencyResolver, "resolve", autospec=True, wraps=DependencyResolver.resolve
+        ) as resolve,
+    ):
         lazy_units = _resolved_source_units(
             _selection_config(source_version, root_pk, lazy_dest, lazy_dest.latest_version())
         )
@@ -349,12 +458,15 @@ def test_lazy_fetches_all_providers_for_required_capabilities():
             ],
             dependency_solving=True,
         )
-    with mock.patch.object(
-        RepositoryVersionSource,
-        "providers",
-        autospec=True,
-        wraps=RepositoryVersionSource.providers,
-    ) as providers:
+    with (
+        _unlimited_budget(),
+        mock.patch.object(
+            RepositoryVersionSource,
+            "providers",
+            autospec=True,
+            wraps=RepositoryVersionSource.providers,
+        ) as providers,
+    ):
         copy_content(
             [
                 {
@@ -566,7 +678,10 @@ def test_installed_providers_queue_their_requires():
 
     resolver._prefetch_installed()
 
-    assert "dep" in {fetchable_capability(capability) for capability in resolver._needed}
+    leaves = {
+        leaf for capability in resolver._needed for leaf in dependency_capabilities(capability)
+    }
+    assert "dep" in leaves
 
 
 @pytest.mark.django_db
@@ -594,9 +709,12 @@ def test_lazy_matches_full_for_non_native_dependency_providers():
         _selection_config(source_version, root_pk, full_dest, full_dest.latest_version()),
         lazy=False,
     )
-    with mock.patch.object(
-        DependencyResolver, "resolve", autospec=True, wraps=DependencyResolver.resolve
-    ) as resolve:
+    with (
+        _unlimited_budget(),
+        mock.patch.object(
+            DependencyResolver, "resolve", autospec=True, wraps=DependencyResolver.resolve
+        ) as resolve,
+    ):
         lazy_units = _resolved_source_units(
             _selection_config(source_version, root_pk, lazy_dest, lazy_dest.latest_version())
         )
@@ -635,9 +753,12 @@ def test_lazy_fetches_every_operand_of_a_rich_dependency():
         _selection_config(source_version, root_pk, full_dest, full_dest.latest_version()),
         lazy=False,
     )
-    with mock.patch.object(
-        DependencyResolver, "resolve", autospec=True, wraps=DependencyResolver.resolve
-    ) as resolve:
+    with (
+        _unlimited_budget(),
+        mock.patch.object(
+            DependencyResolver, "resolve", autospec=True, wraps=DependencyResolver.resolve
+        ) as resolve,
+    ):
         lazy_units = _resolved_source_units(
             _selection_config(source_version, root_pk, lazy_dest, lazy_dest.latest_version())
         )
@@ -683,6 +804,8 @@ def test_lazy_retries_with_installed_filelists():
         _selection_config(source_version, root_pk, full_dest, full_base), lazy=False
     )
     with (
+        # The retry is what this test covers; keep the planner from vetoing the small fixture.
+        mock.patch.object(DependencyResolver, "_full_load_units", return_value=None),
         mock.patch.object(
             DependencyResolver, "resolve", autospec=True, wraps=DependencyResolver.resolve
         ) as resolve,
@@ -728,6 +851,7 @@ def test_lazy_filelist_retry_falls_back_for_a_large_installed_closure():
     dest_repo, dest_base = _installed_destination([provider_name], metadata=metadata)
 
     with (
+        mock.patch.object(DependencyResolver, "_full_load_units", return_value=None),
         mock.patch.object(DependencyResolver, "MAX_FILELIST_RETRY_UNITS", 0),
         mock.patch.object(
             DependencyResolver, "resolve", autospec=True, wraps=DependencyResolver.resolve
@@ -763,6 +887,7 @@ def test_lazy_installed_budget_falls_back_to_full():
     dest_repo, dest_base = _installed_destination(caps, metadata=metadata)
 
     with (
+        mock.patch.object(DependencyResolver, "_full_load_units", return_value=None),
         mock.patch.object(DependencyResolver, "MAX_LAZY_INSTALLED_CAPABILITIES", 1),
         mock.patch.object(
             DependencyResolver, "resolve", autospec=True, wraps=DependencyResolver.resolve
@@ -798,6 +923,7 @@ def test_lazy_expansion_budget_falls_back_to_full(attribute, limit):
     dest_repo = _new_dest_repo()
 
     with (
+        mock.patch.object(DependencyResolver, "_full_load_units", return_value=None),
         mock.patch.object(DependencyResolver, attribute, limit),
         mock.patch.object(
             DependencyResolver, "resolve", autospec=True, wraps=DependencyResolver.resolve
@@ -837,9 +963,12 @@ def test_rich_dependency_with_absent_operands_matches_full():
         _selection_config(source_version, root_pk, full_dest, full_dest.latest_version()),
         lazy=False,
     )
-    with mock.patch.object(
-        DependencyResolver, "resolve", autospec=True, wraps=DependencyResolver.resolve
-    ) as resolve:
+    with (
+        _unlimited_budget(),
+        mock.patch.object(
+            DependencyResolver, "resolve", autospec=True, wraps=DependencyResolver.resolve
+        ) as resolve,
+    ):
         lazy_units = _resolved_source_units(
             _selection_config(source_version, root_pk, lazy_dest, lazy_dest.latest_version())
         )
@@ -1035,12 +1164,426 @@ def test_lazy_upgrade_matches_full():
     config = _selection_config(source_version, root_pk, dest_repo, dest_base)
 
     full_units = _resolved_source_units(config, lazy=False, upgrade=True)
-    with mock.patch.object(
-        DependencyResolver, "resolve", autospec=True, wraps=DependencyResolver.resolve
-    ) as resolve:
+    with (
+        _unlimited_budget(),
+        mock.patch.object(
+            DependencyResolver, "resolve", autospec=True, wraps=DependencyResolver.resolve
+        ) as resolve,
+    ):
         lazy_units = _resolved_source_units(config, lazy=True, upgrade=True)
 
     assert resolve.call_count == 1
     assert lazy_units == full_units
     expected = {(_source_name(source_version), str(pk)) for pk in (root_pk, dep_pk)}
     assert expected <= lazy_units
+
+
+@pytest.mark.django_db
+def test_cost_budget_falls_back_when_lazy_cannot_beat_the_full_load():
+    """A lazy attempt that is projected to cost more than the full load is abandoned."""
+    prefix = uuid.uuid4().hex
+    root_name = f"{prefix}-root"
+    dep_name = f"{prefix}-dep"
+    metadata = {
+        root_name: {"requires": [[dep_name, "", "", "", "", False]]},
+        dep_name: {"provides": [[dep_name, "EQ", "0", "1.0", "1", False]]},
+    }
+    with RepoContentFactory(repo_name=f"cost-budget-{prefix}") as repo:
+        root_pk = repo.add_packages([root_name], metadata=metadata)[0]
+        repo.add_packages([dep_name], metadata=metadata)
+        repo.add_packages([f"{prefix}-filler-{i}" for i in range(20)])
+    dest_repo = _new_dest_repo()
+
+    with (
+        mock.patch.object(DependencyResolver, "_full_load_units", return_value=1),
+        mock.patch.object(
+            DependencyResolver, "resolve", autospec=True, wraps=DependencyResolver.resolve
+        ) as resolve,
+    ):
+        copy_content(
+            _selection_config(repo.version, root_pk, dest_repo, dest_repo.latest_version()),
+            dependency_solving=True,
+        )
+
+    assert resolve.call_count == 2
+    resolved = set(dest_repo.latest_version().content.values_list("pk", flat=True))
+    assert root_pk in resolved
+
+
+@pytest.mark.django_db
+def test_cost_budget_keeps_a_cheap_lazy_closure():
+    """A closure far smaller than the full load resolves lazily without falling back."""
+    prefix = uuid.uuid4().hex
+    root_name = f"{prefix}-root"
+    dep_name = f"{prefix}-dep"
+    metadata = {
+        root_name: {"requires": [[dep_name, "", "", "", "", False]]},
+        dep_name: {"provides": [[dep_name, "EQ", "0", "1.0", "1", False]]},
+    }
+    with RepoContentFactory(repo_name=f"cost-cheap-{prefix}") as repo:
+        root_pk, dep_pk = repo.add_packages([root_name, dep_name], metadata=metadata)
+        repo.add_packages([f"{prefix}-filler-{i}" for i in range(200)])
+    dest_repo = _new_dest_repo()
+
+    with mock.patch.object(
+        DependencyResolver, "resolve", autospec=True, wraps=DependencyResolver.resolve
+    ) as resolve:
+        copy_content(
+            _selection_config(repo.version, root_pk, dest_repo, dest_repo.latest_version()),
+            dependency_solving=True,
+        )
+
+    assert resolve.call_count == 1
+    resolved = set(dest_repo.latest_version().content.values_list("pk", flat=True))
+    assert {root_pk, dep_pk} <= resolved
+
+
+@pytest.mark.django_db
+def test_lazy_falls_back_past_the_iteration_limit():
+    """A closure that needs another solver round than allowed abandons lazily."""
+    prefix = uuid.uuid4().hex
+    dep_name = f"{prefix}-dep"
+    root_name = f"{prefix}-root"
+    metadata = {
+        root_name: {"requires": [[dep_name, "", "", "", "", False]]},
+        dep_name: {"provides": [[dep_name, "EQ", "0", "1.0", "1", False]]},
+    }
+    with RepoContentFactory(repo_name=f"iteration-{prefix}") as repo:
+        root_pk, dep_pk = repo.add_packages([root_name, dep_name], metadata=metadata)
+    dest = _new_dest_repo()
+
+    with (
+        _unlimited_budget(),
+        mock.patch.object(DependencyResolver, "MAX_ITERATIONS", 1),
+        mock.patch.object(
+            DependencyResolver, "resolve", autospec=True, wraps=DependencyResolver.resolve
+        ) as resolve,
+    ):
+        copy_content(
+            _selection_config(repo.version, root_pk, dest, dest.latest_version()),
+            dependency_solving=True,
+        )
+
+    assert resolve.call_count == 2
+    assert {root_pk, dep_pk} <= set(dest.latest_version().content.values_list("pk", flat=True))
+
+
+@pytest.mark.django_db
+def test_lazy_falls_back_with_too_many_unresolved_capabilities():
+    """A round that exposes more missing capabilities than allowed abandons lazily."""
+    prefix = uuid.uuid4().hex
+    root_name = f"{prefix}-root"
+    cap_a, cap_b = f"{prefix}-cap-a", f"{prefix}-cap-b"
+    lib_a, lib_b = f"{prefix}-lib-a", f"{prefix}-lib-b"
+    metadata = {
+        root_name: {"requires": [[cap_a, "", "", "", "", False], [cap_b, "", "", "", "", False]]},
+        lib_a: {"provides": [[cap_a, "EQ", "0", "1.0", "1", False]]},
+        lib_b: {"provides": [[cap_b, "EQ", "0", "1.0", "1", False]]},
+    }
+    with RepoContentFactory(repo_name=f"unresolved-{prefix}") as repo:
+        root_pk, lib_a_pk, lib_b_pk = repo.add_packages(
+            [root_name, lib_a, lib_b], metadata=metadata
+        )
+    dest = _new_dest_repo()
+
+    with (
+        _unlimited_budget(),
+        mock.patch.object(DependencyResolver, "MAX_LAZY_CAPABILITIES", 1),
+        mock.patch.object(
+            DependencyResolver, "resolve", autospec=True, wraps=DependencyResolver.resolve
+        ) as resolve,
+    ):
+        copy_content(
+            _selection_config(repo.version, root_pk, dest, dest.latest_version()),
+            dependency_solving=True,
+        )
+
+    assert resolve.call_count == 2
+    # The i686 providers are not installable on this host; the fallback must still copy the root.
+    assert root_pk in set(dest.latest_version().content.values_list("pk", flat=True))
+
+
+@pytest.mark.django_db
+def test_lazy_falls_back_past_the_name_group_cap():
+    """A closure that would seed more name groups than allowed abandons lazily."""
+    prefix = uuid.uuid4().hex
+    root_name = f"{prefix}-root"
+    lib_a, lib_b = f"{prefix}-lib-a", f"{prefix}-lib-b"
+    metadata = {
+        root_name: {"requires": [[lib_a, "", "", "", "", False], [lib_b, "", "", "", "", False]]},
+        lib_a: {
+            "arch": "i686",
+            "provides": [[lib_a, "EQ", "0", "1.0", "1", False]],
+        },
+        lib_b: {
+            "arch": "i686",
+            "provides": [[lib_b, "EQ", "0", "1.0", "1", False]],
+        },
+    }
+    with RepoContentFactory(repo_name=f"namegroups-{prefix}") as repo:
+        root_pk, lib_a_pk, lib_b_pk = repo.add_packages(
+            [root_name, lib_a, lib_b], metadata=metadata
+        )
+    dest = _new_dest_repo()
+
+    with (
+        _unlimited_budget(),
+        mock.patch.object(DependencyResolver, "MAX_LAZY_NAME_GROUPS", 0),
+        mock.patch.object(
+            DependencyResolver, "resolve", autospec=True, wraps=DependencyResolver.resolve
+        ) as resolve,
+    ):
+        copy_content(
+            _selection_config(repo.version, root_pk, dest, dest.latest_version()),
+            dependency_solving=True,
+        )
+
+    assert resolve.call_count == 2
+    # The i686 providers are not installable on this host; the fallback must still copy the root.
+    assert root_pk in set(dest.latest_version().content.values_list("pk", flat=True))
+
+
+@pytest.mark.django_db
+def test_lazy_falls_back_past_the_name_group_unit_cap():
+    """A name group that would load more units than allowed abandons lazily."""
+    prefix = uuid.uuid4().hex
+    lib_name = f"{prefix}-lib"
+    with RepoContentFactory(repo_name=f"namegroupunits-{prefix}") as repo:
+        lib_pk = repo.add_packages([lib_name], metadata={lib_name: {"arch": "i686"}})[0]
+        repo.add_packages(
+            [lib_name],
+            metadata={
+                lib_name: {
+                    "arch": "x86_64",
+                    "version": "2.0",
+                    "pkgId": f"{prefix}-lib-native",
+                }
+            },
+        )
+    dest = _new_dest_repo()
+
+    with (
+        _unlimited_budget(),
+        mock.patch.object(DependencyResolver, "MAX_LAZY_NAME_GROUP_UNITS", 0),
+        mock.patch.object(
+            DependencyResolver, "resolve", autospec=True, wraps=DependencyResolver.resolve
+        ) as resolve,
+    ):
+        copy_content(
+            _selection_config(repo.version, lib_pk, dest, dest.latest_version()),
+            dependency_solving=True,
+        )
+
+    assert resolve.call_count == 2
+    assert lib_pk in set(dest.latest_version().content.values_list("pk", flat=True))
+
+
+@pytest.mark.django_db
+def test_unparseable_dependency_falls_back_to_full():
+    """A requirement the tokenizer cannot parse abandons the lazy attempt."""
+    prefix = uuid.uuid4().hex
+    dep_name = f"{prefix}-dep"
+    root_name = f"{prefix}-root"
+    metadata = {
+        root_name: {"requires": [[dep_name, "", "", "", "", False]]},
+        dep_name: {"provides": [[dep_name, "EQ", "0", "1.0", "1", False]]},
+    }
+    with RepoContentFactory(repo_name=f"unparseable-{prefix}") as repo:
+        root_pk, dep_pk = repo.add_packages([root_name, dep_name], metadata=metadata)
+    dest = _new_dest_repo()
+
+    with (
+        _unlimited_budget(),
+        mock.patch("pulp_rpm.app.dependency_resolution.dependency_capabilities", return_value=None),
+        mock.patch.object(
+            DependencyResolver, "resolve", autospec=True, wraps=DependencyResolver.resolve
+        ) as resolve,
+    ):
+        copy_content(
+            _selection_config(repo.version, root_pk, dest, dest.latest_version()),
+            dependency_solving=True,
+        )
+
+    assert resolve.call_count == 2
+    assert {root_pk, dep_pk} <= set(dest.latest_version().content.values_list("pk", flat=True))
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("flags", ["EQ", "GE", "LT"])
+def test_lazy_matches_full_for_versioned_requirements(flags):
+    """Versioned requirements resolve identically lazily and fully."""
+    prefix = uuid.uuid4().hex
+    dep_name = f"{prefix}-dep"
+    root_name = f"{prefix}-root"
+    metadata = {
+        root_name: {"requires": [[dep_name, flags, "0", "1.0", "1", False]]},
+        dep_name: {
+            "version": "2.0",
+            "provides": [[dep_name, "EQ", "0", "2.0", "1", False]],
+        },
+    }
+    with RepoContentFactory(repo_name=f"versioned-{prefix}") as repo:
+        root_pk = repo.add_packages([root_name, dep_name], metadata=metadata)[0]
+        repo.add_packages([f"{prefix}-filler-{i}" for i in range(10)])
+    full_dest, lazy_dest = _new_dest_repo(), _new_dest_repo()
+
+    full_units = _resolved_source_units(
+        _selection_config(repo.version, root_pk, full_dest, full_dest.latest_version()), lazy=False
+    )
+    with _unlimited_budget():
+        lazy_units = _resolved_source_units(
+            _selection_config(repo.version, root_pk, lazy_dest, lazy_dest.latest_version())
+        )
+
+    assert lazy_units == full_units
+
+
+@pytest.mark.django_db
+def test_lazy_matches_full_for_rpmlib_requirements():
+    """rpmlib requirements resolve identically lazily and fully."""
+    prefix = uuid.uuid4().hex
+    root_name = f"{prefix}-root"
+    metadata = {root_name: {"requires": [["rpmlib(CompressedFileNames)", "", "", "", "", False]]}}
+    with RepoContentFactory(repo_name=f"rpmlib-{prefix}") as repo:
+        root_pk = repo.add_packages([root_name], metadata=metadata)[0]
+        repo.add_packages([f"{prefix}-filler-{i}" for i in range(10)])
+    full_dest, lazy_dest = _new_dest_repo(), _new_dest_repo()
+
+    full_units = _resolved_source_units(
+        _selection_config(repo.version, root_pk, full_dest, full_dest.latest_version()), lazy=False
+    )
+    with _unlimited_budget():
+        lazy_units = _resolved_source_units(
+            _selection_config(repo.version, root_pk, lazy_dest, lazy_dest.latest_version())
+        )
+
+    assert lazy_units == full_units
+
+
+@pytest.mark.django_db
+def test_empty_selection_copies_nothing():
+    """An explicit empty selection resolves to nothing and creates no version."""
+    prefix = uuid.uuid4().hex
+    with RepoContentFactory(repo_name=f"empty-{prefix}") as repo:
+        repo.add_packages([f"{prefix}-pkg"])
+    dest = _new_dest_repo()
+
+    config = [{"source_repo_version": repo.version.pk, "dest_repo": dest.pk, "content": []}]
+    with mock.patch.object(
+        DependencyResolver, "resolve", autospec=True, wraps=DependencyResolver.resolve
+    ):
+        copy_content(config, dependency_solving=True)
+
+    assert dest.latest_version().content.count() == 0
+
+
+@pytest.mark.django_db
+def test_selection_load_budget_falls_back():
+    """A selection that alone costs more than the full load abandons lazily."""
+    prefix = uuid.uuid4().hex
+    with RepoContentFactory(repo_name=f"selection-budget-{prefix}") as repo:
+        first, second = repo.add_packages([f"{prefix}-a", f"{prefix}-b"])
+        repo.add_packages([f"{prefix}-filler-{i}" for i in range(10)])
+    dest = _new_dest_repo()
+
+    with (
+        mock.patch.object(DependencyResolver, "_full_load_units", return_value=1),
+        mock.patch.object(
+            DependencyResolver, "resolve", autospec=True, wraps=DependencyResolver.resolve
+        ) as resolve,
+    ):
+        copy_content(
+            [
+                {
+                    "source_repo_version": repo.version.pk,
+                    "dest_repo": dest.pk,
+                    "content": [first, second],
+                }
+            ],
+            dependency_solving=True,
+        )
+
+    assert resolve.call_count == 2
+    assert {first, second} <= set(dest.latest_version().content.values_list("pk", flat=True))
+
+
+@pytest.mark.django_db
+def test_installed_prefetch_budget_falls_back():
+    """A prefetch whose provider queries exceed the budget abandons lazily."""
+    prefix = uuid.uuid4().hex
+    cap = f"{prefix}-cap"
+    root_name = f"{prefix}-root"
+    provider_name = f"{prefix}-provider"
+    metadata = {
+        root_name: {"requires": [[cap, "", "", "", "", False]]},
+        provider_name: {"provides": [[cap, "EQ", "0", "1.0", "1", False]]},
+    }
+    with RepoContentFactory(repo_name=f"prefetch-budget-{prefix}") as repo:
+        root_pk = repo.add_packages([root_name], metadata=metadata)[0]
+        repo.add_packages([f"{prefix}-filler-{i}" for i in range(10)])
+    dest_repo, dest_base = _installed_destination([provider_name], metadata=metadata)
+
+    with (
+        mock.patch.object(DependencyResolver, "_full_load_units", return_value=5),
+        mock.patch.object(
+            DependencyResolver, "resolve", autospec=True, wraps=DependencyResolver.resolve
+        ) as resolve,
+    ):
+        copy_content(
+            _selection_config(repo.version, root_pk, dest_repo, dest_base),
+            dependency_solving=True,
+        )
+
+    assert resolve.call_count == 2
+    assert root_pk in set(dest_repo.latest_version().content.values_list("pk", flat=True))
+
+
+@pytest.mark.django_db
+def test_name_group_budget_falls_back():
+    """A name group whose lookups exceed the budget abandons lazily."""
+    prefix = uuid.uuid4().hex
+    lib_name = f"{prefix}-lib"
+    with RepoContentFactory(repo_name=f"namegroup-budget-{prefix}") as repo:
+        lib_pk = repo.add_packages([lib_name], metadata={lib_name: {"arch": "i686"}})[0]
+    dest = _new_dest_repo()
+
+    with (
+        mock.patch.object(DependencyResolver, "_full_load_units", return_value=5),
+        mock.patch.object(
+            DependencyResolver, "resolve", autospec=True, wraps=DependencyResolver.resolve
+        ) as resolve,
+    ):
+        copy_content(
+            _selection_config(repo.version, lib_pk, dest, dest.latest_version()),
+            dependency_solving=True,
+        )
+
+    assert resolve.call_count == 2
+    assert lib_pk in set(dest.latest_version().content.values_list("pk", flat=True))
+
+
+@pytest.mark.django_db
+def test_provider_units_are_built_once():
+    """A package matching several capabilities is fetched and built once."""
+    prefix = uuid.uuid4().hex
+    provider = f"{prefix}-provider"
+    cap_a, cap_b = f"{prefix}-cap-a", f"{prefix}-cap-b"
+    metadata = {
+        provider: {
+            "provides": [
+                [cap_a, "EQ", "0", "1.0", "1", False],
+                [cap_b, "EQ", "0", "1.0", "1", False],
+            ]
+        }
+    }
+    with RepoContentFactory(repo_name=f"unit-cache-{prefix}") as repo:
+        (provider_pk,) = repo.add_packages([provider], metadata=metadata)
+    source = RepositoryVersionSource(repo.version, SourceMode.SELECTION, [provider_pk])
+
+    with mock.patch.object(
+        PackageUnit, "from_row", autospec=True, wraps=PackageUnit.from_row
+    ) as build:
+        units = source.providers([cap_a, cap_b])
+
+    assert {unit.pk for unit in units} == {provider_pk}
+    assert build.call_count == 1

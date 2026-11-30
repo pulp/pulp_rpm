@@ -1,20 +1,19 @@
 """Resolve the dependency closure of a copy selection against content sources."""
 
-import logging
 import platform
 from collections import deque
 
-from pulp_rpm.app.dependency_sources import SourceMode
+from pulp_rpm.app import models
+from pulp_rpm.app.dependency_sources import PROVIDER_BATCH_SIZE, SourceMode
 from pulp_rpm.app.depsolving import (
     COMBINED_TARGET_REPO_NAME,
     InstalledFilelistsRequired,
     LazyLoadingNotApplicable,
+    LazyLoadingTooExpensive,
     SolvPolicy,
     capability_lookup_names,
     dependency_capabilities,
 )
-
-logger = logging.getLogger(__name__)
 
 # libsolv's multilib and update rules are name-scoped: a full solve considers every arch of a
 # name. Names holding only these arches need no same-name expansion.
@@ -44,6 +43,71 @@ def _capabilities(unit):
     return capabilities
 
 
+def _provider_query_cost(capabilities):
+    """The number of provider lookups these capabilities issue against one source.
+
+    A name batch is one statement; path capabilities share one provides lookup and one file scan.
+    """
+    paths = sum(1 for capability in capabilities if capability.startswith("/"))
+    names = len(capabilities) - paths
+    batches = (names + PROVIDER_BATCH_SIZE - 1) // PROVIDER_BATCH_SIZE if names else 0
+    return batches + (2 if paths else 0)
+
+
+def _source_full_load_units(source):
+    """The work units a full load of this source costs, or None when it cannot be estimated."""
+    repo_version = getattr(source, "repo_version", None)
+    counts = getattr(repo_version, "counts", None)
+    if counts is None:
+        return None
+    rows = dict(counts.filter(count_type="P").values_list("content_type", "count"))
+    packages = rows.get(models.Package.get_pulp_type())
+    if packages is None:
+        content_ids = getattr(repo_version, "content_ids", None)
+        return len(content_ids) if content_ids is not None else None
+    modules = rows.get(models.Modulemd.get_pulp_type(), 0) + rows.get(
+        models.ModulemdDefaults.get_pulp_type(), 0
+    )
+    return packages + modules
+
+
+class WorkBudget:
+    """Cost allowance for a lazy attempt, measured in the work a full load would spend.
+
+    A loaded package or module row costs one unit, the same rate the full-load estimate
+    counts them at. Provider queries are weighted into the same units, so the decision does
+    not depend on wall clock time.
+    """
+
+    # A provider lookup is a round trip plus query planning; a load is one row conversion.
+    # Real resolves measure ~3-5 ms per lookup against ~0.5-1 ms per loaded row, so a lookup
+    # costs several rows. Price it at the conservative end: the abort has to come early enough
+    # that exploration abandoned part-way costs less than the full load it falls back to.
+    QUERY_WEIGHT = 20
+
+    def __init__(self, full_units, prior_spent=0):
+        self.full_units = full_units
+        self.spent = prior_spent
+        self.queries = 0
+
+    def add_units(self):
+        self.spent += 1
+
+    def add_queries(self, count):
+        self.queries += count
+        self.spent += count * self.QUERY_WEIGHT
+
+    def affordable(self, queries=0):
+        return self.spent + queries * self.QUERY_WEIGHT <= self.full_units
+
+    def ensure(self, phase, queries=0):
+        projected = self.spent + queries * self.QUERY_WEIGHT
+        if projected > self.full_units:
+            raise LazyLoadingTooExpensive(
+                phase, spent=self.spent, projected=projected, budget=self.full_units
+            )
+
+
 class DependencyResolver:
     """Compute the dependency closure of a selection and map it back to repository units.
 
@@ -55,20 +119,20 @@ class DependencyResolver:
     # Each solver round can reveal capabilities outside the closure; deeper chains use a full load.
     MAX_ITERATIONS = 20
     MAX_LAZY_CAPABILITIES = 1000
-    # A complete closure reproduces the full solve's provider choices, so bound it and fall back.
-    # Growing past these is cheaper to abandon: later provider fetches cost more than the closure
-    # saves, so the attempt is cut short and the full load runs.
-    MAX_LAZY_EXPANDED_CAPABILITIES = 1000
-    MAX_LAZY_EXPANDED_UNITS = 1500
+    # Batched provider lookups made exploring a closure cheap, so these bound a pathological
+    # fan-out rather than the typical attempt; the work budget decides when to stop.
+    MAX_LAZY_EXPANDED_CAPABILITIES = 5000
+    MAX_LAZY_EXPANDED_UNITS = 5000
     MAX_LAZY_INSTALLED_CAPABILITIES = 2000
     MAX_FILELIST_RETRY_CAPABILITIES = 500
     # The retry reloads every installed provider with its filelist, so bound what it would reload.
     MAX_FILELIST_RETRY_UNITS = 500
     MAX_LAZY_NAME_GROUPS = 2000
     MAX_LAZY_NAME_GROUP_UNITS = 5000
-    EXPANSION_BATCH_SIZE = 50
 
-    def __init__(self, candidates, installed, focus_installed=True, installed_files=False):
+    def __init__(
+        self, candidates, installed, focus_installed=True, installed_files=False, prior_spend=0
+    ):
         self.candidates = candidates  # [(libsolv repo name, source)]
         self.installed = installed  # [source]
         self.focus_installed = focus_installed
@@ -90,6 +154,26 @@ class DependencyResolver:
             for source in installed
             if source.mode is SourceMode.INSTALLED
         )
+        self._budget = None
+        if self.lazy:
+            full_units = self._full_load_units()
+            if full_units:
+                self._budget = WorkBudget(full_units, prior_spent=prior_spend)
+
+    @property
+    def spent(self):
+        """The work units spent by this attempt, for a follow-up attempt's budget."""
+        return self._budget.spent if self._budget is not None else 0
+
+    def _full_load_units(self):
+        """The work units a full load of every source and destination would spend."""
+        total = 0
+        for source in [source for _, source in self.candidates] + list(self.installed):
+            units = _source_full_load_units(source)
+            if units is None:
+                return None
+            total += units
+        return total
 
     @property
     def lazy(self):
@@ -102,6 +186,8 @@ class DependencyResolver:
         if not self.lazy:
             solver, problems = self._solve_once()
             return self.policy.result(solver, problems, self._passthrough)
+        if self._budget is not None:
+            self._budget.ensure("selection load")
         return self._resolve_lazily()
 
     def _add_unit(self, unit, repo_name):
@@ -114,6 +200,8 @@ class DependencyResolver:
                         "unparseable dependency {}".format(dependency[0])
                     )
         self.policy.add(unit, repo_name)
+        if self._budget is not None:
+            self._budget.add_units()
         name = getattr(unit, "name", None)
         arch = getattr(unit, "arch", None)
         if name and arch is not None:
@@ -234,6 +322,15 @@ class DependencyResolver:
         self._installed_expanded.update(paths)
         if len(self._installed_expanded) > self.MAX_LAZY_INSTALLED_CAPABILITIES:
             raise LazyLoadingNotApplicable("too many expanded installed capabilities")
+        queries = 0
+        if self._budget is not None:
+            queries = sum(
+                _provider_query_cost(names) + _provider_query_cost(paths)
+                for source in self.installed
+                if source.mode is not SourceMode.FULL
+            )
+            self._budget.ensure("installed prefetch", queries=queries)
+            self._budget.add_queries(queries)
         for source in self.installed:
             if source.mode is SourceMode.FULL:
                 continue
@@ -250,6 +347,10 @@ class DependencyResolver:
                 elif unit.pk in self._installed_without_files:
                     # The unit is in the pool without its filelist, so the solver cannot see
                     # that it owns this path; retry the solve with installed filelists.
+                    if self._budget is not None and not self._budget.affordable(queries=queries):
+                        raise LazyLoadingNotApplicable(
+                            "installed filelists needed for a large closure"
+                        )
                     if (
                         len(self._installed_expanded) > self.MAX_FILELIST_RETRY_CAPABILITIES
                         or self._installed_units > self.MAX_FILELIST_RETRY_UNITS
@@ -277,6 +378,13 @@ class DependencyResolver:
             return False
         if len(self._name_groups_seeded) + len(pending) > self.MAX_LAZY_NAME_GROUPS:
             raise LazyLoadingNotApplicable("too many expanded name groups")
+        if self._budget is not None:
+            sources = sum(
+                1 for _, source in self.candidates if source.mode is not SourceMode.FULL
+            ) + sum(1 for source in self.installed if source.mode is not SourceMode.FULL)
+            queries = ((len(pending) + PROVIDER_BATCH_SIZE - 1) // PROVIDER_BATCH_SIZE) * sources
+            self._budget.ensure("name groups", queries=queries)
+            self._budget.add_queries(queries)
         pending = sorted(pending)
         for repo_name, source in self.candidates:
             if source.mode is SourceMode.FULL:
@@ -291,7 +399,7 @@ class DependencyResolver:
         for source in self.installed:
             if source.mode is SourceMode.FULL:
                 continue
-            for unit in source.units_named(pending, installed=True, with_files=True):
+            for unit in source.units_named(pending, with_files=True):
                 if not self._add_unit(unit, COMBINED_TARGET_REPO_NAME):
                     continue
                 self._name_group_units += 1
@@ -306,15 +414,45 @@ class DependencyResolver:
 
         The solver only asks for capabilities its current pool cannot satisfy, so expanding the
         closure of exactly those keeps the pool small when the destination already provides them.
+
+        Path capabilities are deferred to the end of the round: a file scan reads the whole
+        version, so one scan per source answers every path the round discovered.
         """
         queue = deque(names)
         while queue:
-            batch = self._take_capabilities(queue)
-            for start in range(0, len(batch), self.EXPANSION_BATCH_SIZE):
-                chunk = batch[start : start + self.EXPANSION_BATCH_SIZE]
-                for repo_name, source in self.candidates:
-                    if source.mode is not SourceMode.FULL:
-                        self._add_expanded(source, chunk, repo_name, queue)
+            pending_paths = {}
+            while queue:
+                batch = self._take_capabilities(queue)
+                for start in range(0, len(batch), PROVIDER_BATCH_SIZE):
+                    chunk = batch[start : start + PROVIDER_BATCH_SIZE]
+                    names_chunk = [c for c in chunk if not c.startswith("/")]
+                    paths = [c for c in chunk if c.startswith("/")]
+                    if names_chunk:
+                        self._charge_queries(names_chunk)
+                    for repo_name, source in self.candidates:
+                        if source.mode is SourceMode.FULL:
+                            continue
+                        if paths:
+                            pending_paths.setdefault((repo_name, source), set()).update(paths)
+                        if names_chunk:
+                            self._add_expanded(source, names_chunk, repo_name, queue)
+            for (repo_name, source), paths in pending_paths.items():
+                self._charge_queries(sorted(paths), sources=[source])
+                self._add_expanded(source, sorted(paths), repo_name, queue)
+
+    def _charge_queries(self, capabilities, sources=None):
+        """Charge the provider lookups this batch issues, aborting when the budget cannot pay."""
+        if self._budget is None:
+            return
+        if sources is None:
+            sources = [source for _, source in self.candidates]
+        queries = sum(
+            _provider_query_cost(capabilities)
+            for source in sources
+            if source.mode is not SourceMode.FULL
+        )
+        self._budget.ensure("expansion", queries=queries)
+        self._budget.add_queries(queries)
 
     def _take_capabilities(self, queue):
         names = []

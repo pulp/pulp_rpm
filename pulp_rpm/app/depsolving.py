@@ -43,6 +43,21 @@ class LazyLoadingNotApplicable(Exception):
     """The selection cannot be solved from a partial pool; fall back to a full load."""
 
 
+class LazyLoadingTooExpensive(LazyLoadingNotApplicable):
+    """The lazy attempt reached the cost of the full load; abandon it at this phase."""
+
+    def __init__(self, phase, *, spent, projected, budget):
+        super().__init__(
+            "lazy load abandoned at {}: {} work units spent, {} projected, {} available".format(
+                phase, spent, projected, budget
+            )
+        )
+        self.phase = phase
+        self.spent = spent
+        self.projected = projected
+        self.budget = budget
+
+
 class InstalledFilelistsRequired(Exception):
     """A path dependency needs installed filelists; retry the lazy solve with them."""
 
@@ -220,16 +235,6 @@ def dependency_capabilities(dependency):
     return (name,) if name else ()
 
 
-def fetchable_capability(dependency):
-    """The capability to look up for a dependency."""
-    if not dependency:
-        return None
-    if is_rich_dependency(dependency):
-        leaves = rich_operand_leaves(dependency)
-        return leaves[0] if leaves else None
-    return capability_name(dependency).lstrip("(") or None
-
-
 def capability_lookup_names(capability):
     """The capabilities to query for a dependency capability.
 
@@ -249,10 +254,6 @@ def capability_lookup_names(capability):
     if dot and _normalized_arch(suffix) in _KNOWN_ARCHES:
         names.add(base)
     return names
-
-
-def jsonpath_escape(value):
-    return value.replace("\\", "\\\\").replace('"', '\\"')
 
 
 # The name for the repo inside libsolv which represents the combined set of target/destination

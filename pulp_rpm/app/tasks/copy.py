@@ -45,25 +45,13 @@ def _process_entry(entry):
     )
 
 
-def _should_load_lazily(source_repo_version, dest_repo_version, selection_size):
-    """Whether a selective copy can start from the selection instead of the whole version."""
-    content_ids = source_repo_version.content_ids
-    if content_ids is None:
-        return False
-    if not settings.SOLVER_LAZY_MODULES and (
-        has_modules(source_repo_version) or has_modules(dest_repo_version)
-    ):
-        return False
-    return selection_size * 4 < len(content_ids)
-
-
 def _selection_with_children(repo_version, content_pks):
     """The selected content plus the content it references (advisories, groups, ...)."""
     selected = get_content_in_repoversion(repo_version).filter(safe_in("pk", content_pks))
     return selected | find_children_of_content(selected, repo_version)
 
 
-def _resolve(config, lazy, dependency_upgrade, installed_files=False):
+def _resolve(config, lazy, dependency_upgrade, installed_files=False, prior_spend=0):
     """Resolve the dependency closure for every config entry."""
     candidates = {}
     installed = {}
@@ -91,11 +79,13 @@ def _resolve(config, lazy, dependency_upgrade, installed_files=False):
                 )
             )
 
-        load_lazily = (
-            lazy
-            and bool(selection_pks)
-            and _should_load_lazily(source_repo_version, dest_repo_version, len(selection_pks))
-        )
+        load_lazily = lazy and bool(selection_pks)
+        if (
+            load_lazily
+            and not settings.SOLVER_LAZY_MODULES
+            and (has_modules(source_repo_version) or has_modules(dest_repo_version))
+        ):
+            load_lazily = False
         source = RepositoryVersionSource(
             source_repo_version,
             SourceMode.SELECTION if load_lazily else SourceMode.FULL,
@@ -116,6 +106,7 @@ def _resolve(config, lazy, dependency_upgrade, installed_files=False):
         list(installed.values()),
         focus_installed=not dependency_upgrade,
         installed_files=installed_files,
+        prior_spend=prior_spend,
     )
     try:
         resolved = resolver.resolve()
@@ -129,6 +120,7 @@ def _resolve(config, lazy, dependency_upgrade, installed_files=False):
             lazy=lazy,
             dependency_upgrade=dependency_upgrade,
             installed_files=True,
+            prior_spend=resolver.spent,
         )
     except LazyLoadingNotApplicable as exc:
         if not lazy:
