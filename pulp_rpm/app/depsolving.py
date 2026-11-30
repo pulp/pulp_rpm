@@ -5,6 +5,7 @@ import solv
 from django.conf import settings
 
 from pulp_rpm.app import models
+from pulp_rpm.app.sql_utils import get_content_in_repoversion
 
 logger = logging.getLogger(__name__)
 
@@ -21,7 +22,6 @@ RPM_FIELDS = [
     "release",
     "epoch",
     "arch",
-    "rpm_vendor",
     "provides",
     "requires",
     "files",
@@ -42,7 +42,6 @@ MODULE_DEFAULTS_FIELDS = [
     "pk",
     "module",
     "stream",
-    "profiles",
 ]
 
 
@@ -160,12 +159,7 @@ def rpm_to_solvable(solv_repo, unit):
     arch = unit.get("arch", "noarch")
     solvable.arch = arch
 
-    vendor = unit.get("vendor")
-    if vendor:
-        vendor = vendor
-        solvable.vendor = vendor
-
-    for attribute_name in ("requires", "provides", "recommends"):
+    for attribute_name in ("requires", "provides"):
         for depunit in unit.get(attribute_name, []):
             rpm_dependency_conversion(solvable, depunit, attribute_name)
 
@@ -356,7 +350,6 @@ def module_to_solvable(solv_repo, unit):
         module_artifacts_conversion(pool, solvable, artifact_name, artifact_evr, artifact_arch)
 
     module_dependencies_conversion(pool, solvable, unit.get("dependencies", []))
-    pool.createwhatprovides()  # TODO: It would be great to do this less often
 
     return solvable
 
@@ -494,7 +487,6 @@ def module_defaults_unit_to_solvable(solv_repo, unit):
         # tell libsolv that this solvable provides the module-default for the module name
         solvable.add_deparray(solv.SOLVABLE_PROVIDES, module_default_depid)
 
-        pool.createwhatprovides()
         for module in pool.whatprovides(module_depid):
             # module default metadata doesn't have to specify a stream, we only want to make
             # module:name:stream:{ver}:{ctx} provide the default when it does. However, in either
@@ -542,11 +534,7 @@ class UnitSolvableMapping:
         self._mapping_solvable_to_unit.setdefault(solvable.id, (unit_id, repo_id))
         self._mapping_unit_to_solvable.setdefault((unit_id, repo_id), solvable)
 
-        logger.debug(
-            "Loaded unit {unit}, {repo} as {solvable}".format(
-                unit=unit_id, solvable=solvable, repo=repo_id
-            )
-        )
+        logger.debug("Loaded unit %s, %s as %s", unit_id, solvable, repo_id)
 
     def register_repo(self, repo_id, libsolv_repo):
         """Store the repo (Pulp) - repo (libsolv) pair."""
@@ -592,6 +580,11 @@ class Solver:
         self._pool.setarch()  # prevent https://github.com/openSUSE/libsolv/issues/267
         self._pool.set_flag(solv.Pool.POOL_FLAG_IMPLICITOBSOLETEUSESCOLORS, 1)
         self.mapping = UnitSolvableMapping()
+        self._loaded_versions = {}
+
+    def _create_whatprovides(self):
+        """Build the pool-wide provides index."""
+        self._pool.createwhatprovides()
 
     def finalize(self):
         """Finalize the solver - a finalized solver is ready for depsolving.
@@ -602,7 +595,7 @@ class Solver:
         """
         self._pool.installed = self.mapping.get_repo(COMBINED_TARGET_REPO_NAME)
         self._pool.addfileprovides()
-        self._pool.createwhatprovides()
+        self._create_whatprovides()
         self._finalized = True
 
     def load_source_repo(self, repo_version):
@@ -648,6 +641,10 @@ class Solver:
         Args:
             override_repo_name (str): Override name to use when adding solvables to a libsolv repo
         """
+        cache_key = (repo_version.pk, as_target)
+        if cache_key in self._loaded_versions:
+            return self._loaded_versions[cache_key]
+
         if as_target:
             libsolv_repo_name = COMBINED_TARGET_REPO_NAME
         else:
@@ -664,46 +661,45 @@ class Solver:
 
         # Load packages into the solver
 
-        package_ids = repo_version.content.filter(pulp_type=models.Package.get_pulp_type()).only(
-            "pk"
+        packages = get_content_in_repoversion(
+            repo_version, pulp_type=models.Package.get_pulp_type(), cast=True
         )
 
-        nonmodular_rpms = models.Package.objects.filter(
-            pk__in=package_ids, is_modular=False
-        ).values(*RPM_FIELDS)
+        nonmodular_rpms = packages.filter(is_modular=False).values(*RPM_FIELDS)
 
         for rpm in nonmodular_rpms.iterator(chunk_size=5000):
             self._add_unit_to_solver(rpm_to_solvable, rpm, repo, libsolv_repo_name)
 
-        modular_rpms = models.Package.objects.filter(pk__in=package_ids, is_modular=True).values(
-            *RPM_FIELDS
-        )
+        modular_rpms = packages.filter(is_modular=True).values(*RPM_FIELDS)
 
         for rpm in modular_rpms.iterator(chunk_size=5000):
             self._add_unit_to_solver(rpm_to_solvable, rpm, repo, libsolv_repo_name)
 
         # Load modules into the solver
 
-        module_ids = repo_version.content.filter(pulp_type=models.Modulemd.get_pulp_type()).only(
-            "pk"
-        )
+        modules = get_content_in_repoversion(
+            repo_version, pulp_type=models.Modulemd.get_pulp_type(), cast=True
+        ).values(*MODULE_FIELDS)
 
-        modules = models.Modulemd.objects.filter(pk__in=module_ids).values(*MODULE_FIELDS)
-
+        has_modules = False
         for module in modules.iterator(chunk_size=5000):
             self._add_unit_to_solver(module_to_solvable, module, repo, libsolv_repo_name)
+            has_modules = True
+
+        if has_modules:
+            self._create_whatprovides()
 
         # Load module defaults into the solver
 
-        module_defaults_ids = repo_version.content.filter(
-            pulp_type=models.ModulemdDefaults.get_pulp_type()
-        ).only("pk")
-
-        modulemd_defaults = models.ModulemdDefaults.objects.filter(
-            pk__in=module_defaults_ids
+        modulemd_defaults = get_content_in_repoversion(
+            repo_version, pulp_type=models.ModulemdDefaults.get_pulp_type(), cast=True
         ).values(*MODULE_DEFAULTS_FIELDS)
 
+        provides_indexed = has_modules
         for module_default in modulemd_defaults.iterator(chunk_size=5000):
+            if not provides_indexed:
+                self._create_whatprovides()
+                provides_indexed = True
             self._add_unit_to_solver(
                 module_defaults_unit_to_solvable, module_default, repo, libsolv_repo_name
             )
@@ -712,6 +708,7 @@ class Solver:
         self._finalized = False
 
         repodata.internalize()
+        self._loaded_versions[cache_key] = libsolv_repo_name
         return libsolv_repo_name
 
     def _add_unit_to_solver(self, conversion_func, unit, repo, libsolv_repo_name):
@@ -783,7 +780,6 @@ class Solver:
                     solvables.append(self.mapping.get_solvable(unit.pk, repo))
                 passthrough[repo].add(unit.pk)
 
-        self._pool.createwhatprovides()
         flags = solv.Job.SOLVER_INSTALL | solv.Job.SOLVER_SOLVABLE
 
         solvables_to_copy = set(solvables)

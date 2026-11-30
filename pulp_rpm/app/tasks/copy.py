@@ -250,11 +250,11 @@ def copy_content(config, dependency_solving, dependency_upgrade=False):
             # those two sets to copy the specified content + children.
             content_in_repo = get_content_in_repoversion(source_repo_version)
             if content_pks is None:
-                content = content_in_repo
+                content_to_copy[source_repo_name] = content_in_repo
             else:
                 content = content_in_repo.filter(safe_in("pk", content_pks))
-            children = find_children_of_content(content, source_repo_version)
-            content_to_copy[source_repo_name] = content | children
+                children = find_children_of_content(content, source_repo_version)
+                content_to_copy[source_repo_name] = content | children
 
         solver.finalize()
 

@@ -1,0 +1,1 @@
+Reduced the CPU and memory cost of dependency solving: repository content is loaded via a database-side subquery instead of one bind parameter per unit, unused package metadata is no longer fetched, copy-all no longer resolves child content, and solver debug dumps are now opt-in (`SOLVER_DEBUG_LOGS` defaults to false).
