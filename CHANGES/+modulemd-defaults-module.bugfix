@@ -1,0 +1,1 @@
+Fixed modulemd-defaults solvables being created for a `None` module instead of linking to the module they default.

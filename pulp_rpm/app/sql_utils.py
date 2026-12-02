@@ -1,10 +1,10 @@
 from collections.abc import Iterable
 
-from django.db.models import F, Field, Func, Q, Window
+from django.db.models import F, Field, Q, Window
 from django.db.models.functions import RowNumber
 from django.db.models.lookups import Lookup
 
-from pulpcore.plugin.models import Content, RepositoryVersion
+from pulpcore.plugin.models import Content
 from pulpcore.plugin.util import get_domain_pk
 
 
@@ -60,28 +60,14 @@ def get_content_in_repoversion(repo_version, content_qs=None, pulp_type=None, ca
             Content rows, so its own fields (not just pk) are accessible on the results.
             Requires pulp_type.
     """
-    # TODO: remove once RepositoryVersion.get_content() applies its own unnest() workaround
-    # unconditionally instead of only when content_ids has >= 65535 items.
-    #
-    # The reason behind this to enable testing membership against a large set (repo content)
-    # with few query params, which the use of the pg array solves. Besides that, the query
-    # leverages the fact that the table already contains the content_ids field, so it can
-    # select the content in the repository version directly on the db side (without requiring
-    # the app to ever re-send the whole set).
-    repo_content_ids = (
-        RepositoryVersion.objects.filter(pk=repo_version.pk)
-        .annotate(cids=Func(F("content_ids"), function="unnest"))
-        .values_list("cids", flat=True)
-    )
-
     if cast:
         if pulp_type is None:
             raise ValueError("cast=True requires pulp_type")
         content_qs = Content.get_model_for_pulp_type(pulp_type).objects
-        return content_qs.filter(pk__in=repo_content_ids, pulp_domain=get_domain_pk())
 
     content_qs = content_qs if content_qs is not None else Content.objects
-    content_qs = content_qs.filter(pk__in=repo_content_ids, pulp_domain=get_domain_pk())
+    content_qs = repo_version.get_content(content_qs)
+    content_qs = content_qs.filter(pulp_domain=get_domain_pk())
     if pulp_type is not None:
         content_qs = content_qs.filter(pulp_type=pulp_type)
     return content_qs

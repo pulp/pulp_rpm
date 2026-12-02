@@ -1,3 +1,6 @@
+import logging
+
+from django.conf import settings
 from django.db import transaction
 from django.db.models import BooleanField
 from django.db.models.expressions import RawSQL
@@ -5,7 +8,9 @@ from django.db.models.expressions import RawSQL
 from pulpcore.plugin.models import Content, RepositoryVersion
 from pulpcore.plugin.util import get_domain_pk
 
-from pulp_rpm.app.depsolving import Solver
+from pulp_rpm.app.dependency_resolution import DependencyResolver
+from pulp_rpm.app.dependency_sources import RepositoryVersionSource, SourceMode, has_modules
+from pulp_rpm.app.depsolving import InstalledFilelistsRequired, LazyLoadingNotApplicable
 from pulp_rpm.app.models import (
     Modulemd,
     Package,
@@ -16,6 +21,159 @@ from pulp_rpm.app.models import (
     UpdateRecord,
 )
 from pulp_rpm.app.sql_utils import annotate_with_age, get_content_in_repoversion, safe_in
+
+logger = logging.getLogger(__name__)
+
+
+def normalize_dependency_config(config):
+    """Merge entries that differ only in their content selection.
+
+    Dependency solving maps each source repository version to exactly one destination, so
+    entries sharing a source, destination and base version are one entry with the union of
+    their selections. A source mapped to more than one destination is rejected.
+    """
+    merged = {}
+    order = []
+    for entry in config:
+        key = (entry["source_repo_version"], entry["dest_repo"], entry.get("dest_base_version"))
+        if key not in merged:
+            merged[key] = dict(entry)
+            order.append(key)
+            continue
+        target = merged[key]
+        if target.get("content") is None or entry.get("content") is None:
+            target["content"] = None
+        else:
+            target["content"] = list(dict.fromkeys(target["content"] + entry["content"]))
+
+    destinations = {}
+    for source_repo_version, dest_repo, dest_base_version in merged:
+        destinations.setdefault(source_repo_version, set()).add((dest_repo, dest_base_version))
+    if any(len(found) > 1 for found in destinations.values()):
+        raise ValueError(
+            "When dependency_solving is enabled, all config entries with the same "
+            "source_repo_version must target the same dest_repo and dest_base_version."
+        )
+    return [merged[key] for key in order]
+
+
+def _process_entry(entry):
+    """Resolve one copy config entry into its source, destination and selection."""
+    source_repo_version = RepositoryVersion.objects.get(pk=entry["source_repo_version"])
+    dest_repo = RpmRepository.objects.get(pk=entry["dest_repo"])
+
+    dest_version_provided = bool(entry.get("dest_base_version"))
+    if dest_version_provided:
+        dest_repo_version = RepositoryVersion.objects.get(pk=entry["dest_base_version"])
+    else:
+        dest_repo_version = dest_repo.latest_version()
+    content_pks = entry.get("content")
+    return (
+        source_repo_version,
+        dest_repo_version,
+        dest_repo,
+        content_pks,
+        dest_version_provided,
+    )
+
+
+def _selection_with_children(repo_version, content_pks):
+    """The selected content plus the content it references (advisories, groups, ...)."""
+    selected = get_content_in_repoversion(repo_version).filter(safe_in("pk", content_pks))
+    return selected | find_children_of_content(selected, repo_version)
+
+
+def _resolve(config, lazy, dependency_upgrade, installed_files=False, prior_spend=0):
+    """Resolve the dependency closure for every config entry."""
+    candidates = {}
+    installed = {}
+    repo_mapping = {}
+    libsolv_repo_names = {}
+    base_versions = {}
+
+    for entry in config:
+        (
+            source_repo_version,
+            dest_repo_version,
+            dest_repo,
+            content_pks,
+            dest_version_provided,
+        ) = _process_entry(entry)
+
+        repo_mapping[source_repo_version] = dest_repo_version
+        base_versions[source_repo_version] = dest_version_provided
+
+        selection_pks = None
+        if content_pks is not None:
+            selection_pks = list(
+                _selection_with_children(source_repo_version, content_pks).values_list(
+                    "pk", flat=True
+                )
+            )
+
+        load_lazily = lazy and bool(selection_pks)
+        if (
+            load_lazily
+            and not settings.SOLVER_LAZY_MODULES
+            and (has_modules(source_repo_version) or has_modules(dest_repo_version))
+        ):
+            load_lazily = False
+        source = RepositoryVersionSource(
+            source_repo_version,
+            SourceMode.SELECTION if load_lazily else SourceMode.FULL,
+            selection_pks,
+        )
+        candidates[source.name] = source
+        libsolv_repo_names[source.name] = source_repo_version
+        installed_source = RepositoryVersionSource(
+            dest_repo_version,
+            SourceMode.INSTALLED if load_lazily else SourceMode.FULL,
+        )
+        existing = installed.get(dest_repo_version.pk)
+        if existing is None or installed_source.mode is SourceMode.FULL:
+            installed[dest_repo_version.pk] = installed_source
+
+    resolver = DependencyResolver(
+        list(candidates.items()),
+        list(installed.values()),
+        focus_installed=not dependency_upgrade,
+        installed_files=installed_files,
+        prior_spend=prior_spend,
+    )
+    try:
+        resolved = resolver.resolve()
+    except InstalledFilelistsRequired as exc:
+        if installed_files:
+            logger.info("Falling back to a full dependency-solving load: %s", exc)
+            return _resolve(config, lazy=False, dependency_upgrade=dependency_upgrade)
+        logger.info("Retrying the dependency-solving load with installed filelists: %s", exc)
+        return _resolve(
+            config,
+            lazy=lazy,
+            dependency_upgrade=dependency_upgrade,
+            installed_files=True,
+            prior_spend=resolver.spent,
+        )
+    except LazyLoadingNotApplicable as exc:
+        if not lazy:
+            raise
+        logger.info("Falling back to a full dependency-solving load: %s", exc)
+        return _resolve(config, lazy=False, dependency_upgrade=dependency_upgrade)
+    return resolved, repo_mapping, libsolv_repo_names, base_versions
+
+
+def _check_against_full_resolution(config, resolved, dependency_upgrade):
+    """Fail when resolving lazily produced different units than resolving fully."""
+    full, _, _, _ = _resolve(config, lazy=False, dependency_upgrade=dependency_upgrade)
+    lazy_units = {(repo_name, pk) for repo_name, pks in resolved.items() for pk in pks}
+    full_units = {(repo_name, pk) for repo_name, pks in full.items() for pk in pks}
+    if lazy_units != full_units:
+        raise RuntimeError(
+            "Lazy dependency resolution diverged from the full resolution: "
+            "{} unit(s) missing, {} unit(s) unexpected".format(
+                len(full_units - lazy_units), len(lazy_units - full_units)
+            )
+        )
 
 
 def find_children_of_content(content, src_repo_version):
@@ -29,6 +187,15 @@ def find_children_of_content(content, src_repo_version):
 
     Returns: Queryset of Content objects that are children of the intial set of content
     """
+    child_types = (
+        UpdateRecord.get_pulp_type(),
+        PackageCategory.get_pulp_type(),
+        PackageEnvironment.get_pulp_type(),
+        PackageGroup.get_pulp_type(),
+    )
+    if not content.filter(pulp_type__in=child_types).exists():
+        return Content.objects.none()
+
     # Content that were selected to be copied
     advisory_ids = content.filter(pulp_type=UpdateRecord.get_pulp_type()).only("pk")
     packagecategory_ids = content.filter(pulp_type=PackageCategory.get_pulp_type()).only("pk")
@@ -171,24 +338,6 @@ def copy_content(config, dependency_solving, dependency_upgrade=False):
         content_pks: a list of content pks to copy from source to destination
     """
 
-    def process_entry(entry):
-        source_repo_version = RepositoryVersion.objects.get(pk=entry["source_repo_version"])
-        dest_repo = RpmRepository.objects.get(pk=entry["dest_repo"])
-
-        dest_version_provided = bool(entry.get("dest_base_version"))
-        if dest_version_provided:
-            dest_repo_version = RepositoryVersion.objects.get(pk=entry["dest_base_version"])
-        else:
-            dest_repo_version = dest_repo.latest_version()
-        content_pks = entry.get("content")
-        return (
-            source_repo_version,
-            dest_repo_version,
-            dest_repo,
-            content_pks,
-            dest_version_provided,
-        )
-
     if not dependency_solving:
         # No Dependency Solving Branch
         # ============================
@@ -199,15 +348,13 @@ def copy_content(config, dependency_solving, dependency_upgrade=False):
                 dest_repo,
                 content_pks,
                 dest_version_provided,
-            ) = process_entry(entry)
+            ) = _process_entry(entry)
 
             content_in_repo = get_content_in_repoversion(source_repo_version)
             if content_pks is None:
                 content_to_copy = content_in_repo
             else:
-                user_selected = content_in_repo.filter(safe_in("pk", content_pks))
-                content_children = find_children_of_content(user_selected, source_repo_version)
-                content_to_copy = user_selected | content_children
+                content_to_copy = _selection_with_children(source_repo_version, content_pks)
 
             base_version = dest_repo_version if dest_version_provided else None
             with dest_repo.new_version(base_version=base_version) as new_version:
@@ -216,51 +363,15 @@ def copy_content(config, dependency_solving, dependency_upgrade=False):
         # Dependency Solving Branch
         # =========================
 
-        # TODO: a more structured way to store this state would be nice.
-        content_to_copy = {}
-        repo_mapping = {}
-        libsolv_repo_names = {}
-        base_versions = {}
-
-        solver = Solver()
-
-        for entry in config:
-            (
-                source_repo_version,
-                dest_repo_version,
-                dest_repo,
-                content_pks,
-                dest_version_provided,
-            ) = process_entry(entry)
-
-            repo_mapping[source_repo_version] = dest_repo_version
-            base_versions[source_repo_version] = dest_version_provided
-
-            # Load the content from the source and destination repository versions into the solver
-            source_repo_name = solver.load_source_repo(source_repo_version)
-            solver.load_target_repo(dest_repo_version)
-
-            # Store the correspondance between the libsolv name of a repo version and the
-            # actual Pulp repo version, so that we can work backwards to get the latter
-            # from the former.
-            libsolv_repo_names[source_repo_name] = source_repo_version
-
-            # Find all of the matching content in the repository version, then determine
-            # child relationships (e.g. RPM children of Errata/Advisories), then combine
-            # those two sets to copy the specified content + children.
-            content_in_repo = get_content_in_repoversion(source_repo_version)
-            if content_pks is None:
-                content = content_in_repo
-            else:
-                content = content_in_repo.filter(safe_in("pk", content_pks))
-            children = find_children_of_content(content, source_repo_version)
-            content_to_copy[source_repo_name] = content | children
-
-        solver.finalize()
-
-        content_to_copy = solver.resolve_dependencies(
-            content_to_copy, focus_installed=not dependency_upgrade
+        config = normalize_dependency_config(config)
+        solve_lazily = settings.SOLVER_LAZY_LOADING
+        content_to_copy, repo_mapping, libsolv_repo_names, base_versions = _resolve(
+            config,
+            lazy=solve_lazily,
+            dependency_upgrade=dependency_upgrade,
         )
+        if solve_lazily and settings.SOLVER_DIFFERENTIAL_CHECK:
+            _check_against_full_resolution(config, content_to_copy, dependency_upgrade)
 
         # Group units by destination repository before creating new versions.
         # Each config entry loaded its own instance of the destination repository, so
@@ -269,7 +380,10 @@ def copy_content(config, dependency_solving, dependency_upgrade=False):
         # The viewset ensures entries sharing a destination share a dest_base_version.
         dest_content = {}
         for from_repo, units in content_to_copy.items():
-            src_repo_version = libsolv_repo_names[from_repo]
+            src_repo_version = libsolv_repo_names.get(from_repo)
+            if src_repo_version is None:
+                # Installed units are solver context, not content to copy.
+                continue
             dest_repo_version = repo_mapping[src_repo_version]
             base_version = dest_repo_version if base_versions[src_repo_version] else None
             dest_repo = dest_repo_version.repository

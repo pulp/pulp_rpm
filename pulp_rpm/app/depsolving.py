@@ -1,12 +1,260 @@
 import collections
 import logging
+import platform
+import re
+from dataclasses import dataclass
+from uuid import UUID
 
 import solv
 from django.conf import settings
 
-from pulp_rpm.app import models
-
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class PackageUnit:
+    """The package fields dependency solving needs, detached from the database row."""
+
+    pk: UUID
+    name: str
+    epoch: str
+    version: str
+    release: str
+    arch: str
+    provides: tuple = ()
+    requires: tuple = ()
+    files: tuple = ()
+
+    @classmethod
+    def from_row(cls, row):
+        return cls(*row)
+
+
+@dataclass(frozen=True)
+class ModuleUnit:
+    """A modulemd or modulemd-defaults row, kept as the dict the converters expect."""
+
+    pk: UUID
+    kind: str  # "modulemd" or "defaults"
+    data: dict
+
+
+class LazyLoadingNotApplicable(Exception):
+    """The selection cannot be solved from a partial pool; fall back to a full load."""
+
+
+class LazyLoadingTooExpensive(LazyLoadingNotApplicable):
+    """The lazy attempt reached the cost of the full load; abandon it at this phase."""
+
+    def __init__(self, phase, *, spent, projected, budget):
+        super().__init__(
+            "lazy load abandoned at {}: {} work units spent, {} projected, {} available".format(
+                phase, spent, projected, budget
+            )
+        )
+        self.phase = phase
+        self.spent = spent
+        self.projected = projected
+        self.budget = budget
+
+
+class InstalledFilelistsRequired(Exception):
+    """A path dependency needs installed filelists; retry the lazy solve with them."""
+
+
+_RICH_DEPENDENCY_OPERATORS = {"with", "and", "or", "if", "unless", "without", "else"}
+_COMPARISON_CHARS = frozenset("<>=!")
+
+_ARCH_ALIASES = {
+    "x86-64": "x86_64",
+    "x86-32": "i686",
+    "aarch-64": "aarch64",
+    "ppc-64": "ppc64",
+    "ppc-64p7": "ppc64p7",
+    "ppc-64le": "ppc64le",
+    "s390-64": "s390x",
+}
+_PAREN_CAPABILITY = re.compile(r"^(?P<base>[^()\s]+)\((?P<arch>[^()\s]+)\)$")
+
+
+def _normalized_arch(arch):
+    return _ARCH_ALIASES.get(arch, arch).replace("-", "_")
+
+
+_KNOWN_ARCHES = {
+    _normalized_arch(arch)
+    for arch in (
+        platform.machine(),
+        "noarch",
+        "src",
+        "nosrc",
+        "x86_64",
+        "i386",
+        "i486",
+        "i586",
+        "i686",
+        "athlon",
+        "aarch64",
+        "armv6hl",
+        "armv7hl",
+        "armv7l",
+        "ppc",
+        "ppc64",
+        "ppc64le",
+        "ppc64p7",
+        "s390",
+        "s390x",
+        "ia64",
+        "riscv64",
+    )
+}
+
+
+def is_rich_dependency(dependency):
+    """Whether the dependency is an RPM rich (boolean) expression."""
+    return bool(dependency) and dependency.startswith("(")
+
+
+def is_resolvable_capability(dependency):
+    """Whether a dependency can be looked up from the database."""
+    if not dependency or is_rich_dependency(dependency):
+        return False
+    return not any(word in _RICH_DEPENDENCY_OPERATORS for word in dependency.split())
+
+
+def capability_name(dependency):
+    """The capability name of a dependency such as ``bash >= 5.1``."""
+    return dependency.split()[0]
+
+
+def _rich_words(text):
+    """Split the inside of a rich dependency into words, or return None if unbalanced.
+
+    Parentheses that open a nested group are structural; parentheses inside a capability
+    (``perl(Foo)``, ``crate(foo/default)``) stay part of the word.
+    """
+    words = []
+    depth = 0
+    index = 0
+    length = len(text)
+    while index < length:
+        char = text[index]
+        if char in " \t,\n":
+            index += 1
+            continue
+        if char == "(":
+            depth += 1
+            index += 1
+            continue
+        if char == ")":
+            depth -= 1
+            if depth < 0:
+                return None
+            index += 1
+            continue
+        word = []
+        balance = 0
+        while index < length:
+            char = text[index]
+            if char == "(":
+                balance += 1
+                word.append(char)
+                index += 1
+            elif char == ")":
+                if balance:
+                    balance -= 1
+                    word.append(char)
+                    index += 1
+                else:
+                    break
+            elif char in " \t,\n" and not balance:
+                break
+            else:
+                word.append(char)
+                index += 1
+        if balance:
+            return None
+        if word:
+            words.append("".join(word))
+    if depth:
+        return None
+    return words
+
+
+def rich_operand_leaves(dependency):
+    """The leaf capability names of a rich dependency, or None if it cannot be parsed.
+
+    Every operand is returned because the closure must make all of them available; libsolv
+    applies the boolean semantics. Over-accepting a malformed chain only adds providers.
+    """
+    if not is_rich_dependency(dependency):
+        return None
+    text = dependency.strip()
+    if not text.endswith(")"):
+        return None
+    words = _rich_words(text[1:-1])
+    if words is None:
+        return None
+
+    leaves = []
+    expect_operand = True
+    expect_version = False
+    for word in words:
+        if expect_version:
+            expect_version = False
+            expect_operand = False
+            continue
+        if word in _RICH_DEPENDENCY_OPERATORS:
+            if expect_operand:
+                return None
+            expect_operand = True
+            continue
+        if set(word) <= _COMPARISON_CHARS:
+            if expect_operand:
+                return None
+            expect_version = True
+            continue
+        if not word.strip("()"):
+            return None
+        leaves.append(word)
+        expect_operand = False
+    if expect_operand or expect_version or not leaves:
+        return None
+    return tuple(dict.fromkeys(leaves))
+
+
+def dependency_capabilities(dependency):
+    """The leaf capabilities of a dependency, or None if it cannot be parsed."""
+    if not dependency:
+        return ()
+    if is_rich_dependency(dependency):
+        return rich_operand_leaves(dependency)
+    if not is_resolvable_capability(dependency):
+        return None
+    name = capability_name(dependency)
+    return (name,) if name else ()
+
+
+def capability_lookup_names(capability):
+    """The capabilities to query for a dependency capability.
+
+    Arch-qualified capabilities (``glibc(x86-64)``, ``foo.i686``) are also satisfied by the
+    implicit ``name.arch`` provide, which is not stored in the provides column; query the base
+    name as well. Extra providers are a safe superset of what a full solve considers.
+    """
+    names = {capability}
+    if not capability:
+        return names
+    match = _PAREN_CAPABILITY.match(capability)
+    if match:
+        if _normalized_arch(match.group("arch")) in _KNOWN_ARCHES:
+            names.add(match.group("base"))
+        return names
+    base, dot, suffix = capability.rpartition(".")
+    if dot and _normalized_arch(suffix) in _KNOWN_ARCHES:
+        names.add(base)
+    return names
+
 
 # The name for the repo inside libsolv which represents the combined set of target/destination
 # repositories. Libsolv only supports one "installed" repo at a time, therefore we need to
@@ -14,19 +262,6 @@ logger = logging.getLogger(__name__)
 COMBINED_TARGET_REPO_NAME = "combined_target_repo"
 
 # Constants for loading data from the database.
-RPM_FIELDS = [
-    "pk",
-    "name",
-    "version",
-    "release",
-    "epoch",
-    "arch",
-    "rpm_vendor",
-    "provides",
-    "requires",
-    "files",
-]
-
 MODULE_FIELDS = [
     "pk",
     "name",
@@ -42,7 +277,6 @@ MODULE_DEFAULTS_FIELDS = [
     "pk",
     "module",
     "stream",
-    "profiles",
 ]
 
 
@@ -131,7 +365,7 @@ def rpm_to_solvable(solv_repo, unit):
         """A specific, rpm-unit-type filelist attribute conversion."""
         repodata = solv_repo.first_repodata()
 
-        for file_repr in unit.get("files", []):
+        for file_repr in unit.files:
             # file_repr = e.g. (None, '/usr/bin/', 'bash')
             file_dir = file_repr[1]
             file_name = file_repr[2]
@@ -151,26 +385,20 @@ def rpm_to_solvable(solv_repo, unit):
         rel = pool.rel2id(rel, evr_id, solv.REL_EQ)
         solvable.add_deparray(solv.SOLVABLE_PROVIDES, rel)
 
-    name = unit.get("name")
-    solvable.name = name
+    solvable.name = unit.name
 
-    evr = libsolv_formatted_evr(unit.get("epoch"), unit.get("version"), unit.get("release"))
+    evr = libsolv_formatted_evr(unit.epoch, unit.version, unit.release)
     solvable.evr = evr
 
-    arch = unit.get("arch", "noarch")
+    arch = unit.arch or "noarch"
     solvable.arch = arch
 
-    vendor = unit.get("vendor")
-    if vendor:
-        vendor = vendor
-        solvable.vendor = vendor
-
-    for attribute_name in ("requires", "provides", "recommends"):
-        for depunit in unit.get(attribute_name, []):
+    for attribute_name in ("requires", "provides"):
+        for depunit in getattr(unit, attribute_name):
             rpm_dependency_conversion(solvable, depunit, attribute_name)
 
     rpm_filelist_conversion(solvable, unit)
-    rpm_basic_deps(solvable, name, evr, arch)
+    rpm_basic_deps(solvable, unit.name, evr, arch)
 
     return solvable
 
@@ -260,12 +488,13 @@ def rpm_dependency_conversion(solvable, unit, attr_name, dependency_key=None):
     solvable.add_deparray(keyname, dep)
 
 
-def module_to_solvable(solv_repo, unit):
+def module_to_solvable(solv_repo, unit, nevra_index=None):
     """Convert a Pulp Module in dict representation to a libsolv solvable.
 
     Args:
         solv_repo (solv.Repo): The repository the unit is being added into
         unit (pulp_rpm.plugins.models.Model): The unit being converted
+        nevra_index (dict): Optional index of NEVRA -> RPM solvables, used instead of matchdepid.
 
     Returns: (solv.Solvable) The solvable created.
     """
@@ -311,25 +540,35 @@ def module_to_solvable(solv_repo, unit):
         dep_ns_v = dep_n.Rel(solv.REL_EQ, pool.Dep(str(version)))
         solvable.add_deparray(solv.SOLVABLE_PROVIDES, dep_ns_v)
 
-    def module_artifacts_conversion(pool, module_solvable, name, evr, arch):
+    def module_artifacts_conversion(pool, module_solvable, name, evr, arch, key=None):
         # propagate Req: module:$n:$s:$v:$c . $a to the modular RPM i.e
         # make the rpm require this module
-        name_id = pool.str2id(name)
-        evr_id = pool.str2id(evr)
-        arch_id = pool.str2id(arch)
+        targets = None
+        if nevra_index is not None and key is not None:
+            targets = nevra_index.get(key, ())
+        if targets is None:
+            name_id = pool.str2id(name)
+            evr_id = pool.str2id(evr)
+            arch_id = pool.str2id(arch)
 
-        # $n.$a = $evr
-        rel = pool.rel2id(name_id, arch_id, solv.REL_ARCH)
-        rel = pool.rel2id(rel, evr_id, solv.REL_EQ)
-        selection = pool.matchdepid(
-            rel, solv.SOLVABLE_NAME | solv.SOLVABLE_ARCH | solv.SOLVABLE_EVR, solv.SOLVABLE_PROVIDES
-        )
+            # $n.$a = $evr
+            rel = pool.rel2id(name_id, arch_id, solv.REL_ARCH)
+            rel = pool.rel2id(rel, evr_id, solv.REL_EQ)
+            selection = pool.matchdepid(
+                rel,
+                solv.SOLVABLE_NAME | solv.SOLVABLE_ARCH | solv.SOLVABLE_EVR,
+                solv.SOLVABLE_PROVIDES,
+            )
+            targets = selection.solvables()
 
-        for rpm_solvable in selection.solvables():
+        modular = None
+        for rpm_solvable in targets:
             # Make the artifact require this module
             rpm_solvable.add_deparray(solv.SOLVABLE_REQUIRES, module_solvable.nsvca_rel)
             # Provide: modular-package()
-            rpm_solvable.add_deparray(solv.SOLVABLE_PROVIDES, pool.Dep("modular-package()"))
+            if modular is None:
+                modular = pool.Dep("modular-package()")
+            rpm_solvable.add_deparray(solv.SOLVABLE_PROVIDES, modular)
 
     solvable_name = module_solvable_name(unit)
     solvable.name = solvable_name
@@ -353,10 +592,18 @@ def module_to_solvable(solv_repo, unit):
         artifact_arch = nevra_tuple[4] if nevra_tuple[4] else "noarch"
         artifact_evr = libsolv_formatted_evr(artifact_epoch, artifact_version, artifact_release)
 
-        module_artifacts_conversion(pool, solvable, artifact_name, artifact_evr, artifact_arch)
+        key = (
+            artifact_name,
+            int(artifact_epoch or 0),
+            artifact_version,
+            artifact_release,
+            artifact_arch,
+        )
+        module_artifacts_conversion(
+            pool, solvable, artifact_name, artifact_evr, artifact_arch, key=key
+        )
 
     module_dependencies_conversion(pool, solvable, unit.get("dependencies", []))
-    pool.createwhatprovides()  # TODO: It would be great to do this less often
 
     return solvable
 
@@ -472,7 +719,7 @@ def module_defaults_unit_to_solvable(solv_repo, unit):
     # a module default has no arch, use 'noarch'
     solvable.arch = "noarch"
 
-    name = unit.get("name")
+    name = unit.get("module")
     stream = unit.get("stream")
 
     solvable.name = "module-default:{}".format(name)
@@ -494,7 +741,6 @@ def module_defaults_unit_to_solvable(solv_repo, unit):
         # tell libsolv that this solvable provides the module-default for the module name
         solvable.add_deparray(solv.SOLVABLE_PROVIDES, module_default_depid)
 
-        pool.createwhatprovides()
         for module in pool.whatprovides(module_depid):
             # module default metadata doesn't have to specify a stream, we only want to make
             # module:name:stream:{ver}:{ctx} provide the default when it does. However, in either
@@ -542,11 +788,7 @@ class UnitSolvableMapping:
         self._mapping_solvable_to_unit.setdefault(solvable.id, (unit_id, repo_id))
         self._mapping_unit_to_solvable.setdefault((unit_id, repo_id), solvable)
 
-        logger.debug(
-            "Loaded unit {unit}, {repo} as {solvable}".format(
-                unit=unit_id, solvable=solvable, repo=repo_id
-            )
-        )
+        logger.debug("Loaded unit %s, %s as %s", unit_id, solvable, repo_id)
 
     def register_repo(self, repo_id, libsolv_repo):
         """Store the repo (Pulp) - repo (libsolv) pair."""
@@ -582,152 +824,177 @@ class UnitSolvableMapping:
         return repo_unit_map
 
 
-class Solver:
-    """A Solver object that can speak in terms of Pulp units."""
+class SolvPolicy:
+    """Owns the libsolv pool and turns unit additions into a solution."""
 
     def __init__(self):
-        """Solver Init."""
         self._finalized = False
         self._pool = solv.Pool()
         self._pool.setarch()  # prevent https://github.com/openSUSE/libsolv/issues/267
         self._pool.set_flag(solv.Pool.POOL_FLAG_IMPLICITOBSOLETEUSESCOLORS, 1)
         self.mapping = UnitSolvableMapping()
+        self._repos = []
+        self._nevra_index = {}
+        self._module_artifacts = {}
 
-    def finalize(self):
-        """Finalize the solver - a finalized solver is ready for depsolving.
+    def repo(self, repo_name):
+        """The libsolv repo for a Pulp repository version, created on first use."""
+        repo = self.mapping.get_repo(repo_name)
+        if repo is None:
+            repo = self._pool.add_repo(repo_name)
+            self.mapping.register_repo(repo_name, repo)
+            self._repos.append(repo)
+        return repo
 
-        Libsolv needs to perform some scans/hashing operations before it can do certain things.
-        For more details see:
-        https://github.com/openSUSE/libsolv/blob/master/doc/libsolv-bindings.txt
-        """
-        self._pool.installed = self.mapping.get_repo(COMBINED_TARGET_REPO_NAME)
-        self._pool.addfileprovides()
-        self._pool.createwhatprovides()
-        self._finalized = True
-
-    def load_source_repo(self, repo_version):
-        """Load the provided Pulp repo as a source repo.
-
-        All units in the repo will be available to be "installed", or copied.
-        """
-        libsolv_repo_name = self._load_from_version(repo_version)
-        logger.debug(
-            "Loaded repository '{}' version '{}' as source repo".format(
-                repo_version.repository, repo_version.number
-            )
-        )
-        return libsolv_repo_name
-
-    def load_target_repo(self, repo_version):
-        """Load the provided Pulp repo into the combined target repo.
-
-        All units in the repo will be added to the combined target repo, the contents of which
-        are considered "installed" by the solver.
-        """
-        libsolv_repo_name = self._load_from_version(repo_version, as_target=True)
-        logger.debug(
-            "Loaded repository '{}' version '{}' into combined target repo".format(
-                repo_version.repository, repo_version.number
-            )
-        )
-        return libsolv_repo_name
-
-    def _repo_version_to_libsolv_name(self, repo_version):
-        """Produce a name to use for the libsolv repo from the repo version."""
-        return "{}: version={}".format(repo_version.repository.name, repo_version.number)
-
-    def _load_from_version(self, repo_version, as_target=False):
-        """
-        Generate solvables from Pulp units and add them to the mapping.
-
-        In some circumstances, we want to load multiple Pulp "repos" together into one libsolv
-        "repo", because libsolv can only have one repo be "installed" at a time. Therefore, when
-        the override_repo_name is specified, the created solvables are associated with the
-        override repo, but the mapping stores them with their original Pulp repo_id.
-
-        Args:
-            override_repo_name (str): Override name to use when adding solvables to a libsolv repo
-        """
-        if as_target:
-            libsolv_repo_name = COMBINED_TARGET_REPO_NAME
+    def add(self, unit, repo_name):
+        """Add a package or module unit to the pool under its repository version."""
+        repo = self.repo(repo_name)
+        if self.mapping.get_solvable(unit.pk, repo_name) is not None:
+            return
+        if repo.first_repodata() is None:
+            repo.add_repodata()
+        if isinstance(unit, ModuleUnit):
+            if unit.kind == "modulemd":
+                solvable = module_to_solvable(repo, unit.data, nevra_index=self._nevra_index)
+                self._remember_module_artifacts(unit.data, solvable)
+            else:
+                solvable = module_defaults_unit_to_solvable(repo, unit.data)
         else:
-            libsolv_repo_name = self._repo_version_to_libsolv_name(repo_version)
-
-        repo = self.mapping.get_repo(libsolv_repo_name)
-        if not repo:
-            repo = self.mapping.register_repo(
-                libsolv_repo_name, self._pool.add_repo(libsolv_repo_name)
-            )
-            repodata = repo.add_repodata()
-        else:
-            repodata = repo.first_repodata()
-
-        # Load packages into the solver
-
-        package_ids = repo_version.content.filter(pulp_type=models.Package.get_pulp_type()).only(
-            "pk"
-        )
-
-        nonmodular_rpms = models.Package.objects.filter(
-            pk__in=package_ids, is_modular=False
-        ).values(*RPM_FIELDS)
-
-        for rpm in nonmodular_rpms.iterator(chunk_size=5000):
-            self._add_unit_to_solver(rpm_to_solvable, rpm, repo, libsolv_repo_name)
-
-        modular_rpms = models.Package.objects.filter(pk__in=package_ids, is_modular=True).values(
-            *RPM_FIELDS
-        )
-
-        for rpm in modular_rpms.iterator(chunk_size=5000):
-            self._add_unit_to_solver(rpm_to_solvable, rpm, repo, libsolv_repo_name)
-
-        # Load modules into the solver
-
-        module_ids = repo_version.content.filter(pulp_type=models.Modulemd.get_pulp_type()).only(
-            "pk"
-        )
-
-        modules = models.Modulemd.objects.filter(pk__in=module_ids).values(*MODULE_FIELDS)
-
-        for module in modules.iterator(chunk_size=5000):
-            self._add_unit_to_solver(module_to_solvable, module, repo, libsolv_repo_name)
-
-        # Load module defaults into the solver
-
-        module_defaults_ids = repo_version.content.filter(
-            pulp_type=models.ModulemdDefaults.get_pulp_type()
-        ).only("pk")
-
-        modulemd_defaults = models.ModulemdDefaults.objects.filter(
-            pk__in=module_defaults_ids
-        ).values(*MODULE_DEFAULTS_FIELDS)
-
-        for module_default in modulemd_defaults.iterator(chunk_size=5000):
-            self._add_unit_to_solver(
-                module_defaults_unit_to_solvable, module_default, repo, libsolv_repo_name
-            )
-
-        # Need to call pool->addfileprovides(), pool->createwhatprovides() after loading new repo
+            solvable = rpm_to_solvable(repo, unit)
+            self._nevra_index.setdefault(
+                (
+                    unit.name,
+                    int(unit.epoch or 0),
+                    unit.version,
+                    unit.release,
+                    unit.arch or "noarch",
+                ),
+                [],
+            ).append(solvable)
+            self._attach_module_requires(solvable, unit)
+        self.mapping.register(unit.pk, solvable, repo_name)
         self._finalized = False
 
-        repodata.internalize()
-        return libsolv_repo_name
+    def _remember_module_artifacts(self, data, solvable):
+        """Index a module's artifacts so packages materialized later can require it."""
+        module_rel = self._pool.rel2id(
+            self._pool.str2id(solvable.name), self._pool.str2id(solvable.arch), solv.REL_ARCH
+        )
+        for artifact in data.get("artifacts", ()):
+            name, epoch, version, release, arch = parse_nevra(artifact)
+            key = (name, int(epoch or 0), version, release, arch or "noarch")
+            self._module_artifacts.setdefault(key, []).append(module_rel)
 
-    def _add_unit_to_solver(self, conversion_func, unit, repo, libsolv_repo_name):
-        solvable = conversion_func(repo, unit)
-        self.mapping.register(unit["pk"], solvable, libsolv_repo_name)
+    def _attach_module_requires(self, solvable, unit):
+        matches = self._module_artifacts.get(
+            (unit.name, int(unit.epoch or 0), unit.version, unit.release, unit.arch or "noarch")
+        )
+        if not matches:
+            return
+        modular = self._pool.Dep("modular-package()")
+        for module_rel in matches:
+            solvable.add_deparray(solv.SOLVABLE_REQUIRES, module_rel)
+            solvable.add_deparray(solv.SOLVABLE_PROVIDES, modular)
 
-    def _build_warnings(self, problems):
+    def create_whatprovides(self):
+        self._pool.createwhatprovides()
+
+    def finalize(self):
+        """Build the indexes a solve needs, with the installed set in place."""
+        for repo in self._repos:
+            repo.internalize()
+        installed = self.mapping.get_repo(COMBINED_TARGET_REPO_NAME)
+        if installed is not None:
+            self._pool.installed = installed
+        self._pool.addfileprovides()
+        self.create_whatprovides()
+        self._finalized = True
+
+    def install_jobs(self, selected):
+        """Install jobs for the explicitly selected units, keyed by repository version name."""
+        flags = solv.Job.SOLVER_INSTALL | solv.Job.SOLVER_SOLVABLE
+        jobs = []
+        for repo_name, pks in selected.items():
+            for pk in pks:
+                solvable = self.mapping.get_solvable(pk, repo_name)
+                if solvable is None:
+                    continue
+                if solvable.name.startswith("module:"):
+                    module_dep = self._pool.rel2id(
+                        self._pool.str2id(solvable.name),
+                        self._pool.str2id(solvable.arch),
+                        solv.REL_ARCH,
+                    )
+                    jobs.append(self._pool.Job(flags, solvable.id))
+                    for artifact in self._pool.whatcontainsdep(solv.SOLVABLE_REQUIRES, module_dep):
+                        jobs.append(self._pool.Job(flags, artifact.id))
+                else:
+                    jobs.append(self._pool.Job(flags, solvable.id))
+        return jobs
+
+    def solve(self, jobs, focus_installed):
+        """Solve the jobs, preferring versions already in the installed set."""
+        assert self._finalized, "The solver must be finalized before solving"
+        solver = self._pool.Solver()
+        solver.set_flag(solv.Solver.SOLVER_FLAG_FOCUS_INSTALLED, int(focus_installed))
+        if not focus_installed:
+            solver.set_flag(solv.Solver.SOLVER_FLAG_FOCUS_BEST, 1)
+        return solver, solver.solve(jobs)
+
+    @staticmethod
+    def missing_capabilities(raw_problems):
+        """Capabilities from solver problems that the pool does not provide."""
+        missing = set()
+        missing_rule_types = (
+            solv.Solver.SOLVER_RULE_JOB_NOTHING_PROVIDES_DEP,
+            solv.Solver.SOLVER_RULE_JOB_UNKNOWN_PACKAGE,
+            solv.Solver.SOLVER_RULE_PKG_NOTHING_PROVIDES_DEP,
+            solv.Solver.SOLVER_RULE_PKG_REQUIRES,
+        )
+        for problem in raw_problems:
+            for rule in problem.findallproblemrules():
+                infos = rule.allinfos()
+                if not infos:
+                    info = rule.info()
+                    infos = [info] if info else []
+                for info in infos:
+                    if info.type in missing_rule_types and info.dep:
+                        dependency = str(info.dep)
+                        missing.add(
+                            dependency
+                            if is_rich_dependency(dependency)
+                            else capability_name(dependency)
+                        )
+        return missing
+
+    def result(self, solver, raw_problems, passthrough):
+        """Map the solution back to Pulp unit pks, per repository version."""
+        # The solver ignores problems and proceeds associating any new solvables; report the
+        # "real" dependency issues (typically some variant of "can't find the package").
+        dependency_warnings = self._build_warnings(raw_problems)
+        if dependency_warnings:
+            logger.warning(
+                "Encountered problems solving dependencies, copy may be incomplete: {}".format(
+                    ", ".join(dependency_warnings)
+                )
+            )
+
+        transaction = solver.transaction()
+        if settings.SOLVER_DEBUG_LOGS:
+            write_solver_debug_data(solver, raw_problems, self.mapping, full=False)
+
+        solved_units = self.mapping.get_units_from_solvables(set(transaction.newsolvables()))
+        for repo_name, pks in passthrough.items():
+            solved_units[repo_name] |= pks
+        return solved_units
+
+    @staticmethod
+    def _build_warnings(problems):
         """Builds a list of 'warnable' depsolving errors.
 
         "install" problems aren't relevant to "is the repo-version resulting from this copy
         dependency-complete", so we choose to ignore them, as they only hide 'real'
         depsolving issues while alarming the user.
-
-        Args:
-            problems: (list) List of libsolv.Problem from latest depsolving attempt
-        Returns: (list) List of error-strings for 'warnable' problems.
         """
         warn_on = [
             solv.Solver.SOLVER_RULE_JOB_NOTHING_PROVIDES_DEP,
@@ -741,112 +1008,6 @@ class Solver:
                     if info.type in warn_on:
                         warnings.append(str(info))
         return warnings
-
-    def resolve_dependencies(self, unit_repo_map, focus_installed=True):
-        """Resolve the total set of packages needed for the packages passed in, as DNF would.
-
-        Find the set of dependent units and return them in a dictionary where
-        the key is the repository the set of units came from.
-
-        Find the RPM dependencies that need to be copied to satisfy copying the provided units,
-        taking into consideration what units are already present in the target repository.
-
-        Create libsolv jobs to install each one of the units passed in, collect and combine the
-        results. For modules, libsolv jobs are created to install each of their artifacts
-        separately.
-
-        A libsolv "Job" is a request for the libsolv sat solver to process. For instance a job with
-        the flags SOLVER_INSTALL | SOLVER_SOLVABLE will tell libsolv to solve an installation of
-        a package which is specified by solvable ID, as opposed to by name, or by pattern, which
-        are other options available.
-
-        See: https://github.com/openSUSE/libsolv/blob/master/doc/libsolv-bindings.txt#the-job-class
-
-        In the context of this use of libsolv, we have added/are taking advantage of the flag
-        solv.Pool.POOL_FLAG_IMPLICITOBSOLETEUSESCOLORS. to handle multiarch repos correctly.
-
-        Args:
-            unit_repo_map: (dict) An iterable oflibsolv_repo_name =
-
-        Returns: (dict) A dictionary of form {'repo_id': set(unit_ids**)}
-        """
-        assert self._finalized, "Depsolver must be finalized before it can be used"
-
-        solvables = []
-        # units (like advisories) that aren't solved for in the dependency solver need to be
-        # passed through to the end somehow, so let's add them to a second mapping that mirrors
-        # the first and combine them again at the end.
-        passthrough = {k: set() for k in unit_repo_map.keys()}
-        for repo, units in unit_repo_map.items():
-            for unit in units:
-                if unit.pulp_type in {"rpm.package", "rpm.modulemd", "rpm.modulemd_defaults"}:
-                    solvables.append(self.mapping.get_solvable(unit.pk, repo))
-                passthrough[repo].add(unit.pk)
-
-        self._pool.createwhatprovides()
-        flags = solv.Job.SOLVER_INSTALL | solv.Job.SOLVER_SOLVABLE
-
-        solvables_to_copy = set(solvables)
-        result_solvables = set()
-        install_jobs = []
-
-        while solvables_to_copy:
-            # Take one solvable
-            solvable = solvables_to_copy.pop()
-
-            if solvable.name.startswith("module:"):
-                # If the solvable being installed is a module, try to install it and all of its
-                # modular artifact dependencies
-                module_dep = self._pool.rel2id(
-                    self._pool.str2id(solvable.name),
-                    self._pool.str2id(solvable.arch),
-                    solv.REL_ARCH,
-                )
-                module_artifacts = self._pool.whatcontainsdep(solv.SOLVABLE_REQUIRES, module_dep)
-
-                module_install_job = self._pool.Job(flags, solvable.id)
-                install_jobs.append(module_install_job)
-
-                for artifact in module_artifacts:
-                    artifact_install_job = self._pool.Job(flags, artifact.id)
-                    install_jobs.append(artifact_install_job)
-            else:
-                # If the unit being copied is not a module, just install it alone
-                unit_install_job = self._pool.Job(flags, solvable.id)
-                install_jobs.append(unit_install_job)
-
-        # Take a list of jobs, get a solution, return the set of solvables that needed to
-        # be installed.
-        solver = self._pool.Solver()
-        solver.set_flag(solv.Solver.SOLVER_FLAG_FOCUS_INSTALLED, int(focus_installed))
-        # When not focusing on installed packages, also prefer the best (latest) version
-        # so that transitive dependencies are resolved to their newest available version.
-        if not focus_installed:
-            solver.set_flag(solv.Solver.SOLVER_FLAG_FOCUS_BEST, 1)
-
-        raw_problems = solver.solve(install_jobs)
-        # The solver is simply ignoring the problems encountered and proceeds associating
-        # any new solvables/units. This might be reported back to the user one day over
-        # the REST API. For now, log only "real" dependency issues (typically some variant
-        # of "can't find the package"
-        dependency_warnings = self._build_warnings(raw_problems)
-        if dependency_warnings:
-            logger.warning(
-                "Encountered problems solving dependencies, copy may be incomplete: {}".format(
-                    ", ".join(dependency_warnings)
-                )
-            )
-
-        transaction = solver.transaction()
-        if settings.SOLVER_DEBUG_LOGS:
-            write_solver_debug_data(solver, raw_problems, self.mapping, full=False)
-        result_solvables.update(set(transaction.newsolvables()))
-
-        solved_units = self.mapping.get_units_from_solvables(result_solvables)
-        for k in unit_repo_map.keys():
-            solved_units[k] |= passthrough[k]
-
-        return solved_units
 
 
 # Descriptions copied from the libsolv documentation

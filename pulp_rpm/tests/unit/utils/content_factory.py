@@ -4,6 +4,7 @@ from pulpcore.plugin.models import Content
 
 from pulp_rpm.app.models import (
     Modulemd,
+    ModulemdDefaults,
     Package,
     PackageCategory,
     PackageEnvironment,
@@ -42,18 +43,27 @@ class RepoContentFactory:
     def get_repository(self):
         return self._repo
 
-    def add_packages(self, names: list[str]) -> list:
-        """Create one Package per name. Returns their pks, in the same order as `names`."""
+    def add_packages(self, names: list[str], metadata: dict | None = None) -> list:
+        """Create one Package per name. Returns their pks, in the same order as `names`.
+
+        `metadata` maps a package name to extra Package fields (arch, requires, provides, files,
+        pkgId).
+        """
+        metadata = metadata or {}
         pks = []
         for name in names:
+            extra = metadata.get(name, {})
             pk = Package.objects.create(
                 name=name,
                 epoch="0",
-                version="1.0",
-                release="1",
-                arch="noarch",
-                pkgId=f"fakedigest-{name}",
+                version=extra.get("version", "1.0"),
+                release=extra.get("release", "1"),
+                arch=extra.get("arch", "noarch"),
+                pkgId=extra.get("pkgId", f"fakedigest-{name}"),
                 checksum_type="sha256",
+                requires=extra.get("requires", []),
+                provides=extra.get("provides", []),
+                files=extra.get("files", []),
             ).pk
             pks.append(pk)
         self._content_pks.extend(pks)
@@ -96,12 +106,24 @@ class RepoContentFactory:
         self._content_pks.append(environment.pk)
         return environment.pk
 
-    def add_modulemds(self, names: list[str]) -> tuple[list, list]:
-        """Create one Modulemd per name. Returns (nsvcas, pks), both in `names` order."""
+    def add_modulemds(self, names: list[str], metadata: dict | None = None) -> tuple[list, list]:
+        """Create one Modulemd per name. Returns (nsvcas, pks), both in `names` order.
+
+        `metadata` maps a module name to extra fields: stream, version, context, arch,
+        artifacts, dependencies, profiles.
+        """
+        metadata = metadata or {}
         nsvcas = []
         pks = []
         for name in names:
-            nsvca = (name, "stream0", "1", uuid.uuid4().hex[:8], "noarch")
+            extra = metadata.get(name, {})
+            nsvca = (
+                name,
+                extra.get("stream", "stream0"),
+                extra.get("version", "1"),
+                extra.get("context", uuid.uuid4().hex[:8]),
+                extra.get("arch", "noarch"),
+            )
             pk = Modulemd.objects.create(
                 name=nsvca[0],
                 stream=nsvca[1],
@@ -111,11 +133,26 @@ class RepoContentFactory:
                 description="",
                 digest=uuid.uuid4().hex,
                 snippet="",
+                artifacts=extra.get("artifacts", []),
+                dependencies=extra.get("dependencies", []),
+                profiles=extra.get("profiles", {}),
             ).pk
             nsvcas.append(nsvca)
             pks.append(pk)
         self._content_pks.extend(pks)
         return nsvcas, pks
+
+    def add_modulemd_defaults(self, module, stream, profiles=()):
+        """Create a ModulemdDefaults for `module`; returns its pk."""
+        pk = ModulemdDefaults.objects.create(
+            module=module,
+            stream=stream,
+            profiles=list(profiles),
+            digest=uuid.uuid4().hex,
+            snippet="",
+        ).pk
+        self._content_pks.append(pk)
+        return pk
 
     def add_advisory(self, advisory_id, *, package_names=None, module_nsvcas=None):
         """UpdateRecord referencing the given package names and/or module NSVCAs.

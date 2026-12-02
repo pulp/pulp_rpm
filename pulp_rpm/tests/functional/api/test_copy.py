@@ -759,6 +759,117 @@ def test_copy_multiple_sources_to_same_destination_mismatched_base_version_with_
     assert "dest_base_version" in exc.value.body
 
 
+@pytest.mark.parallel
+def test_copy_same_source_to_two_destinations_with_depsolving(
+    rpm_copy_api,
+    rpm_repository_factory,
+    whale_repo,
+):
+    """A source feeds exactly one destination: two are rejected instead of silently dropping one."""
+    src, whale = whale_repo
+    dest_a = rpm_repository_factory()
+    dest_b = rpm_repository_factory()
+
+    data = Copy(
+        config=[
+            {
+                "source_repo_version": src.latest_version_href,
+                "dest_repo": dest_a.pulp_href,
+                "content": [whale.pulp_href],
+            },
+            {
+                "source_repo_version": src.latest_version_href,
+                "dest_repo": dest_b.pulp_href,
+                "content": [whale.pulp_href],
+            },
+        ],
+        dependency_solving=True,
+    )
+    with pytest.raises(ApiException) as exc:
+        rpm_copy_api.copy_content(data)
+    assert exc.value.status == 400
+    assert "source_repo_version" in exc.value.body
+
+
+@pytest.mark.parallel
+def test_copy_same_source_to_two_destinations_without_depsolving(
+    monitor_task,
+    rpm_copy_api,
+    rpm_package_api,
+    rpm_repository_api,
+    rpm_repository_factory,
+    whale_repo,
+):
+    """Without dependency solving each entry is copied on its own."""
+    src, whale = whale_repo
+    packages = {
+        p.name: p for p in rpm_package_api.list(repository_version=src.latest_version_href).results
+    }
+    dest_a = rpm_repository_factory()
+    dest_b = rpm_repository_factory()
+
+    data = Copy(
+        config=[
+            {
+                "source_repo_version": src.latest_version_href,
+                "dest_repo": dest_a.pulp_href,
+                "content": [packages["shark"].pulp_href],
+            },
+            {
+                "source_repo_version": src.latest_version_href,
+                "dest_repo": dest_b.pulp_href,
+                "content": [packages["stork"].pulp_href],
+            },
+        ],
+        dependency_solving=False,
+    )
+    monitor_task(rpm_copy_api.copy_content(data).task)
+
+    for dest, expected in ((dest_a, {"shark"}), (dest_b, {"stork"})):
+        refreshed = rpm_repository_api.read(dest.pulp_href)
+        assert _package_names(rpm_package_api, refreshed.latest_version_href) == expected
+
+
+@pytest.mark.parallel
+def test_copy_same_source_and_destination_merges_selections_with_depsolving(
+    monitor_task,
+    rpm_copy_api,
+    rpm_package_api,
+    rpm_repository_api,
+    rpm_repository_factory,
+    whale_repo,
+):
+    """Entries splitting one source into one destination copy the union of their selections."""
+    src, _ = whale_repo
+    packages = {
+        p.name: p for p in rpm_package_api.list(repository_version=src.latest_version_href).results
+    }
+    dest = rpm_repository_factory()
+
+    data = Copy(
+        config=[
+            {
+                "source_repo_version": src.latest_version_href,
+                "dest_repo": dest.pulp_href,
+                "content": [packages["shark"].pulp_href],
+            },
+            {
+                "source_repo_version": src.latest_version_href,
+                "dest_repo": dest.pulp_href,
+                "content": [packages["stork"].pulp_href],
+            },
+        ],
+        dependency_solving=True,
+    )
+    monitor_task(rpm_copy_api.copy_content(data).task)
+
+    dest = rpm_repository_api.read(dest.pulp_href)
+    assert dest.latest_version_href == f"{dest.pulp_href}versions/1/"
+    names = _package_names(rpm_package_api, dest.latest_version_href)
+    assert {"shark", "stork"} <= names
+    assert "whale" not in names
+
+
 class TestCopyWithKickstartRepoSyncedImmediate:
     def test_kickstart_content(
         self,
