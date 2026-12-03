@@ -104,11 +104,14 @@ def get_content_in_repoversion(repo_version, content_qs=None, pulp_type=None, ca
     # leverages the fact that the table already contains the content_ids field, so it can
     # select the content in the repository version directly on the db side (without requiring
     # the app to ever re-send the whole set).
-    repo_content_ids = (
-        RepositoryVersion.objects.filter(pk=repo_version.pk)
-        .annotate(cids=Func(F("content_ids"), function="unnest"))
-        .values_list("cids", flat=True)
-    )
+    if repo_version.content_ids is None:
+        repo_content_ids = repo_version.content.values_list("pk", flat=True)
+    else:
+        repo_content_ids = (
+            RepositoryVersion.objects.filter(pk=repo_version.pk)
+            .annotate(cids=Func(F("content_ids"), function="unnest"))
+            .values_list("cids", flat=True)
+        )
 
     if cast:
         if pulp_type is None:
