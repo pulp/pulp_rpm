@@ -16,6 +16,7 @@ from pulp_rpm.tests.functional.constants import (
     RPM_MODULAR_FIXTURE_URL,
     RPM_MODULAR_STATIC_FIXTURE_SUMMARY,
     RPM_MODULES_STATIC_CONTEXT_FIXTURE_URL,
+    RPM_SIGNED_FIXTURE_URL,
 )
 from pulp_rpm.tests.functional.utils import MetaPackage, Nevra
 
@@ -533,6 +534,108 @@ class TestCopyWithUnsignedRepoSyncedImmediate:
         # dependency_upgrade should have pulled in kangaroo-0.3 (latest available)
         assert "0.3" in kangaroo_versions
 
+    @pytest.mark.parametrize("dependency_upgrade", [False, True])
+    def test_dependency_upgrade_behind_unchanged_dependencies(
+        self,
+        dependency_upgrade,
+        monitor_task,
+        rpm_copy_api,
+        rpm_package_api,
+        rpm_repository_api,
+        rpm_repository_factory,
+        rpm_unsigned_repo_immediate,
+    ):
+        """Regression test for #4684.
+
+        zebra requires pike, pike requires elephant, elephant requires kangaroo. The destination
+        already has pike, elephant and kangaroo-0.2, so copying zebra brings kangaroo-0.3 only
+        with dependency_upgrade, through two unchanged dependencies.
+        """
+        src = rpm_unsigned_repo_immediate
+        src_packages = _packages_by_nvr(rpm_package_api, src.latest_version_href)
+        # crow is the other dependency of pike.
+        seed = {"pike-2.2-1", "crow-0.8-1", "elephant-8.3-1", "kangaroo-0.2-1"}
+        dest = rpm_repository_factory()
+        response = rpm_repository_api.modify(
+            dest.pulp_href, {"add_content_units": [src_packages[nvr].pulp_href for nvr in seed]}
+        )
+        monitor_task(response.task)
+
+        data = Copy(
+            config=[
+                {
+                    "source_repo_version": src.latest_version_href,
+                    "dest_repo": dest.pulp_href,
+                    "content": [src_packages["zebra-0.1-2"].pulp_href],
+                }
+            ],
+            dependency_solving=True,
+            dependency_upgrade=dependency_upgrade,
+        )
+        monitor_task(rpm_copy_api.copy_content(data).task)
+
+        dest = rpm_repository_api.read(dest.pulp_href)
+        expected = seed | {
+            "zebra-0.1-2",
+            "dolphin-3.10.232-1",
+            "gorilla-0.62-1",
+            "bear-4.1-1",
+            "lion-0.4-1",
+            "tiger-1.0-4",
+            "wolf-9.4-2",
+        }
+        if dependency_upgrade:
+            expected.add("kangaroo-0.3-1")
+        assert set(_packages_by_nvr(rpm_package_api, dest.latest_version_href)) == expected
+
+    def test_dependency_upgrade_keeps_destination_build_of_unchanged_dependency(
+        self,
+        init_and_sync,
+        monitor_task,
+        rpm_copy_api,
+        rpm_package_api,
+        rpm_repository_api,
+        rpm_repository_factory,
+        rpm_unsigned_repo_immediate,
+    ):
+        """Regression test for #4684.
+
+        The destination has the signed elephant, the source has the unsigned elephant with the
+        same NEVRA. Examining elephant to bring kangaroo-0.3 must not replace the signed one.
+        """
+        src = rpm_unsigned_repo_immediate
+        signed_repo, _ = init_and_sync(url=RPM_SIGNED_FIXTURE_URL, policy="on_demand")
+        signed_packages = _packages_by_nvr(rpm_package_api, signed_repo.latest_version_href)
+        src_packages = _packages_by_nvr(rpm_package_api, src.latest_version_href)
+        signed_elephant = signed_packages["elephant-8.3-1"]
+        dest = rpm_repository_factory()
+        seed = [signed_elephant.pulp_href, src_packages["kangaroo-0.2-1"].pulp_href]
+        monitor_task(rpm_repository_api.modify(dest.pulp_href, {"add_content_units": seed}).task)
+
+        data = Copy(
+            config=[
+                {
+                    "source_repo_version": src.latest_version_href,
+                    "dest_repo": dest.pulp_href,
+                    "content": [src_packages["pike-2.2-1"].pulp_href],
+                }
+            ],
+            dependency_solving=True,
+            dependency_upgrade=True,
+        )
+        monitor_task(rpm_copy_api.copy_content(data).task)
+
+        dest = rpm_repository_api.read(dest.pulp_href)
+        dest_packages = _packages_by_nvr(rpm_package_api, dest.latest_version_href)
+        assert set(dest_packages) == {
+            "pike-2.2-1",
+            "crow-0.8-1",
+            "elephant-8.3-1",
+            "kangaroo-0.2-1",
+            "kangaroo-0.3-1",
+        }
+        assert dest_packages["elephant-8.3-1"].pulp_href == signed_elephant.pulp_href
+
 
 @pytest.fixture
 def single_package_repo_factory(repository_builder, init_and_sync, rpm_package_api):
@@ -560,6 +663,13 @@ def single_package_repo_factory(repository_builder, init_and_sync, rpm_package_a
 
 def _package_names(rpm_package_api, repo_version_href):
     return {p.name for p in rpm_package_api.list(repository_version=repo_version_href).results}
+
+
+def _packages_by_nvr(rpm_package_api, repo_version_href):
+    return {
+        f"{p.name}-{p.version}-{p.release}": p
+        for p in rpm_package_api.list(repository_version=repo_version_href).results
+    }
 
 
 @pytest.fixture
