@@ -765,6 +765,11 @@ class Solver:
         In the context of this use of libsolv, we have added/are taking advantage of the flag
         solv.Pool.POOL_FLAG_IMPLICITOBSOLETEUSESCOLORS. to handle multiarch repos correctly.
 
+        When focus_installed is False (dependency_upgrade), the requirements of a package already
+        in the destination repository are resolved again when that package satisfies a requirement
+        and the source repositories have a package with the same NEVRA. Its dependencies are then
+        upgraded, and the missing ones are copied.
+
         Args:
             unit_repo_map: (dict) An iterable oflibsolv_repo_name =
 
@@ -825,6 +830,64 @@ class Solver:
             solver.set_flag(solv.Solver.SOLVER_FLAG_FOCUS_BEST, 1)
 
         raw_problems = solver.solve(install_jobs)
+
+        # A package already in the destination repository that satisfies a requirement is kept
+        # as is, and its own requirements are not resolved again. When upgrading, add a job for
+        # the package with the same NEVRA in the source repositories and solve again. Repeat
+        # while the last solve keeps new packages of the destination repository. These source
+        # packages are left out of the result: the destination already has a package with that
+        # NEVRA, possibly a different build, and with several destination repositories the source
+        # package could be copied to the wrong one.
+        rewalk_twin_ids = set()
+        if not focus_installed and self._pool.installed:
+            installed_keys = {(s.name, s.evr, s.arch) for s in self._pool.installed.solvables}
+            requested_ids = {s.id for s in solvables}
+            twins = {}
+            for source_repo in self._pool.repos:
+                if source_repo.name != self._pool.installed.name:
+                    for candidate in source_repo.solvables:
+                        key = (candidate.name, candidate.evr, candidate.arch)
+                        if key in installed_keys:
+                            twins.setdefault(key, candidate)
+            # Each round goes one level deeper in the dependency tree. The cap only bounds the
+            # solving time. Real dependency trees need far fewer rounds.
+            max_rewalk_rounds = 32
+            walked = set()
+            rewalk_rounds = 0
+            for _ in range(max_rewalk_rounds):
+                extra_jobs = []
+                for kept in self._pool.installed.solvables:
+                    # Modules are installed with their artifacts (see above), not examined here.
+                    if kept.id in walked or kept.name.startswith("module:"):
+                        continue
+                    reason, _rule = solver.describe_decision(kept)
+                    if reason == solv.Solver.SOLVER_REASON_RESOLVE:
+                        walked.add(kept.id)
+                        twin = twins.get((kept.name, kept.evr, kept.arch))
+                        # Requested packages are copied as usual and never left out.
+                        if twin is not None and twin.id not in requested_ids:
+                            extra_jobs.append(self._pool.Job(flags, twin.id))
+                            rewalk_twin_ids.add(twin.id)
+                if not extra_jobs:
+                    break
+                rewalk_rounds += 1
+                install_jobs.extend(extra_jobs)
+                solver = self._pool.Solver()
+                solver.set_flag(solv.Solver.SOLVER_FLAG_FOCUS_INSTALLED, 0)
+                solver.set_flag(solv.Solver.SOLVER_FLAG_FOCUS_BEST, 1)
+                raw_problems = solver.solve(install_jobs)
+            else:
+                logger.warning(
+                    "Stopped upgrading dependencies after {} rounds, some dependencies may "
+                    "not be at their latest version.".format(max_rewalk_rounds)
+                )
+            if rewalk_rounds:
+                logger.debug(
+                    "Examined the dependencies of {} unchanged packages in {} extra rounds.".format(
+                        len(rewalk_twin_ids), rewalk_rounds
+                    )
+                )
+
         # The solver is simply ignoring the problems encountered and proceeds associating
         # any new solvables/units. This might be reported back to the user one day over
         # the REST API. For now, log only "real" dependency issues (typically some variant
@@ -840,7 +903,9 @@ class Solver:
         transaction = solver.transaction()
         if settings.SOLVER_DEBUG_LOGS:
             write_solver_debug_data(solver, raw_problems, self.mapping, full=False)
-        result_solvables.update(set(transaction.newsolvables()))
+        result_solvables.update(
+            s for s in transaction.newsolvables() if s.id not in rewalk_twin_ids
+        )
 
         solved_units = self.mapping.get_units_from_solvables(result_solvables)
         for k in unit_repo_map.keys():

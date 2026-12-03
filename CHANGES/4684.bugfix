@@ -1,0 +1,1 @@
+Fixed `dependency_upgrade` not upgrading dependencies reached through a package that is already in the destination repository with the same NEVRA as in the source repositories. The requirements of such a package are now resolved again, so its dependencies are upgraded and the missing ones are copied.
