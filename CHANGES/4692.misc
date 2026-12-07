@@ -1,0 +1,1 @@
+Disabled solver debug data dumps by default. They can still be enabled with `SOLVER_DEBUG_LOGS`.
