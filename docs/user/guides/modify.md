@@ -272,6 +272,10 @@ For example: if the destination already contains `openssl-libs-3.5.1-3` and the 
 `openssl-libs-3.5.1-7`, copying a package that depends on `openssl-libs` with
 `dependency_upgrade=True` will pull in `-7` instead of keeping `-3`.
 
+This also applies through packages that are already in the destination repository, when the source
+repositories have a package with the same NEVRA: their requirements are resolved again, so their
+dependencies are upgraded and the missing ones are copied.
+
 Dependency solving does have some restrictions to be aware of. The set of content contained by
 all repositories used in a copy operation must be "dependency closed", which is to say that no
 content in any repository may have a dependency which cannot be satisfied by any content present
