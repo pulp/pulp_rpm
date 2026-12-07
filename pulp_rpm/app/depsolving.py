@@ -494,7 +494,6 @@ def module_defaults_unit_to_solvable(solv_repo, unit):
         # tell libsolv that this solvable provides the module-default for the module name
         solvable.add_deparray(solv.SOLVABLE_PROVIDES, module_default_depid)
 
-        pool.createwhatprovides()
         for module in pool.whatprovides(module_depid):
             # module default metadata doesn't have to specify a stream, we only want to make
             # module:name:stream:{ver}:{ctx} provide the default when it does. However, in either
@@ -592,6 +591,10 @@ class Solver:
         self._pool.setarch()  # prevent https://github.com/openSUSE/libsolv/issues/267
         self._pool.set_flag(solv.Pool.POOL_FLAG_IMPLICITOBSOLETEUSESCOLORS, 1)
         self.mapping = UnitSolvableMapping()
+        self._loaded_versions = {}
+
+    def _create_whatprovides(self):
+        self._pool.createwhatprovides()
 
     def finalize(self):
         """Finalize the solver - a finalized solver is ready for depsolving.
@@ -602,7 +605,7 @@ class Solver:
         """
         self._pool.installed = self.mapping.get_repo(COMBINED_TARGET_REPO_NAME)
         self._pool.addfileprovides()
-        self._pool.createwhatprovides()
+        self._create_whatprovides()
         self._finalized = True
 
     def load_source_repo(self, repo_version):
@@ -648,6 +651,9 @@ class Solver:
         Args:
             override_repo_name (str): Override name to use when adding solvables to a libsolv repo
         """
+        cache_key = (repo_version.pk, as_target)
+        if cache_key in self._loaded_versions:
+            return self._loaded_versions[cache_key]
         if as_target:
             libsolv_repo_name = COMBINED_TARGET_REPO_NAME
         else:
@@ -690,8 +696,13 @@ class Solver:
 
         modules = models.Modulemd.objects.filter(pk__in=module_ids).values(*MODULE_FIELDS)
 
+        has_modules = False
         for module in modules.iterator(chunk_size=5000):
             self._add_unit_to_solver(module_to_solvable, module, repo, libsolv_repo_name)
+            has_modules = True
+
+        if has_modules:
+            self._create_whatprovides()
 
         # Load module defaults into the solver
 
@@ -703,7 +714,11 @@ class Solver:
             pk__in=module_defaults_ids
         ).values(*MODULE_DEFAULTS_FIELDS)
 
+        provides_indexed = has_modules
         for module_default in modulemd_defaults.iterator(chunk_size=5000):
+            if not provides_indexed:
+                self._create_whatprovides()
+                provides_indexed = True
             self._add_unit_to_solver(
                 module_defaults_unit_to_solvable, module_default, repo, libsolv_repo_name
             )
@@ -712,6 +727,7 @@ class Solver:
         self._finalized = False
 
         repodata.internalize()
+        self._loaded_versions[cache_key] = libsolv_repo_name
         return libsolv_repo_name
 
     def _add_unit_to_solver(self, conversion_func, unit, repo, libsolv_repo_name):
@@ -783,7 +799,6 @@ class Solver:
                     solvables.append(self.mapping.get_solvable(unit.pk, repo))
                 passthrough[repo].add(unit.pk)
 
-        self._pool.createwhatprovides()
         flags = solv.Job.SOLVER_INSTALL | solv.Job.SOLVER_SOLVABLE
 
         solvables_to_copy = set(solvables)

@@ -152,6 +152,22 @@ def find_children_of_content(content, src_repo_version):
     return Content.objects.filter(safe_in("pk", children))
 
 
+def _content_to_copy(content_in_repo, content_pks, source_repo_version):
+    """Return the content to copy for one config entry.
+
+    Args:
+        content_in_repo (Queryset): Content in the source repo version
+        content_pks (list): Selected content pks, or None to copy the whole version
+        source_repo_version (pulpcore.models.RepositoryVersion): Source repo version
+
+    Returns: Queryset of Content objects selected for copying
+    """
+    if content_pks is None:
+        return content_in_repo
+    content = content_in_repo.filter(safe_in("pk", content_pks))
+    return content | find_children_of_content(content, source_repo_version)
+
+
 @transaction.atomic
 def copy_content(config, dependency_solving, dependency_upgrade=False):
     """
@@ -249,12 +265,9 @@ def copy_content(config, dependency_solving, dependency_upgrade=False):
             # child relationships (e.g. RPM children of Errata/Advisories), then combine
             # those two sets to copy the specified content + children.
             content_in_repo = get_content_in_repoversion(source_repo_version)
-            if content_pks is None:
-                content = content_in_repo
-            else:
-                content = content_in_repo.filter(safe_in("pk", content_pks))
-            children = find_children_of_content(content, source_repo_version)
-            content_to_copy[source_repo_name] = content | children
+            content_to_copy[source_repo_name] = _content_to_copy(
+                content_in_repo, content_pks, source_repo_version
+            )
 
         solver.finalize()
 
