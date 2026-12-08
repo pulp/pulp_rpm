@@ -792,6 +792,17 @@ class Solver:
 
         return install_jobs
 
+    def _solve(self, jobs, focus_installed):
+        """Run libsolv and return the solver and its problems."""
+        solver = self._pool.Solver()
+        solver.set_flag(solv.Solver.SOLVER_FLAG_FOCUS_INSTALLED, int(focus_installed))
+        # When not focusing on installed packages, also prefer the best (latest) version
+        # so that transitive dependencies are resolved to their newest available version.
+        if not focus_installed:
+            solver.set_flag(solv.Solver.SOLVER_FLAG_FOCUS_BEST, 1)
+
+        return solver, solver.solve(jobs)
+
     def resolve_dependencies(self, unit_repo_map, focus_installed=True):
         """Resolve the total set of packages needed for the packages passed in, as DNF would.
 
@@ -836,16 +847,7 @@ class Solver:
         result_solvables = set()
         install_jobs = self._install_jobs(solvables)
 
-        # Take a list of jobs, get a solution, return the set of solvables that needed to
-        # be installed.
-        solver = self._pool.Solver()
-        solver.set_flag(solv.Solver.SOLVER_FLAG_FOCUS_INSTALLED, int(focus_installed))
-        # When not focusing on installed packages, also prefer the best (latest) version
-        # so that transitive dependencies are resolved to their newest available version.
-        if not focus_installed:
-            solver.set_flag(solv.Solver.SOLVER_FLAG_FOCUS_BEST, 1)
-
-        raw_problems = solver.solve(install_jobs)
+        solver, raw_problems = self._solve(install_jobs, focus_installed)
         # The solver is simply ignoring the problems encountered and proceeds associating
         # any new solvables/units. This might be reported back to the user one day over
         # the REST API. For now, log only "real" dependency issues (typically some variant
