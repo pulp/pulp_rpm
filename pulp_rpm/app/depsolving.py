@@ -758,6 +758,40 @@ class Solver:
                         warnings.append(str(info))
         return warnings
 
+    def _install_jobs(self, solvables):
+        """Build the install jobs for the selected solvables."""
+        flags = solv.Job.SOLVER_INSTALL | solv.Job.SOLVER_SOLVABLE
+
+        solvables_to_copy = set(solvables)
+        install_jobs = []
+
+        while solvables_to_copy:
+            # Take one solvable
+            solvable = solvables_to_copy.pop()
+
+            if solvable.name.startswith("module:"):
+                # If the solvable being installed is a module, try to install it and all of its
+                # modular artifact dependencies
+                module_dep = self._pool.rel2id(
+                    self._pool.str2id(solvable.name),
+                    self._pool.str2id(solvable.arch),
+                    solv.REL_ARCH,
+                )
+                module_artifacts = self._pool.whatcontainsdep(solv.SOLVABLE_REQUIRES, module_dep)
+
+                module_install_job = self._pool.Job(flags, solvable.id)
+                install_jobs.append(module_install_job)
+
+                for artifact in module_artifacts:
+                    artifact_install_job = self._pool.Job(flags, artifact.id)
+                    install_jobs.append(artifact_install_job)
+            else:
+                # If the unit being copied is not a module, just install it alone
+                unit_install_job = self._pool.Job(flags, solvable.id)
+                install_jobs.append(unit_install_job)
+
+        return install_jobs
+
     def resolve_dependencies(self, unit_repo_map, focus_installed=True):
         """Resolve the total set of packages needed for the packages passed in, as DNF would.
 
@@ -799,36 +833,8 @@ class Solver:
                     solvables.append(self.mapping.get_solvable(unit.pk, repo))
                 passthrough[repo].add(unit.pk)
 
-        flags = solv.Job.SOLVER_INSTALL | solv.Job.SOLVER_SOLVABLE
-
-        solvables_to_copy = set(solvables)
         result_solvables = set()
-        install_jobs = []
-
-        while solvables_to_copy:
-            # Take one solvable
-            solvable = solvables_to_copy.pop()
-
-            if solvable.name.startswith("module:"):
-                # If the solvable being installed is a module, try to install it and all of its
-                # modular artifact dependencies
-                module_dep = self._pool.rel2id(
-                    self._pool.str2id(solvable.name),
-                    self._pool.str2id(solvable.arch),
-                    solv.REL_ARCH,
-                )
-                module_artifacts = self._pool.whatcontainsdep(solv.SOLVABLE_REQUIRES, module_dep)
-
-                module_install_job = self._pool.Job(flags, solvable.id)
-                install_jobs.append(module_install_job)
-
-                for artifact in module_artifacts:
-                    artifact_install_job = self._pool.Job(flags, artifact.id)
-                    install_jobs.append(artifact_install_job)
-            else:
-                # If the unit being copied is not a module, just install it alone
-                unit_install_job = self._pool.Job(flags, solvable.id)
-                install_jobs.append(unit_install_job)
+        install_jobs = self._install_jobs(solvables)
 
         # Take a list of jobs, get a solution, return the set of solvables that needed to
         # be installed.
