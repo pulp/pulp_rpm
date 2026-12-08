@@ -803,6 +803,32 @@ class Solver:
 
         return solver, solver.solve(jobs)
 
+    def _result(self, solver, raw_problems, passthrough):
+        """Log solver problems, dump debug data, and map the transaction back to units."""
+        result_solvables = set()
+        # The solver is simply ignoring the problems encountered and proceeds associating
+        # any new solvables/units. This might be reported back to the user one day over
+        # the REST API. For now, log only "real" dependency issues (typically some variant
+        # of "can't find the package"
+        dependency_warnings = self._build_warnings(raw_problems)
+        if dependency_warnings:
+            logger.warning(
+                "Encountered problems solving dependencies, copy may be incomplete: {}".format(
+                    ", ".join(dependency_warnings)
+                )
+            )
+
+        transaction = solver.transaction()
+        if settings.SOLVER_DEBUG_LOGS:
+            write_solver_debug_data(solver, raw_problems, self.mapping, full=False)
+        result_solvables.update(set(transaction.newsolvables()))
+
+        solved_units = self.mapping.get_units_from_solvables(result_solvables)
+        for k in passthrough.keys():
+            solved_units[k] |= passthrough[k]
+
+        return solved_units
+
     def resolve_dependencies(self, unit_repo_map, focus_installed=True):
         """Resolve the total set of packages needed for the packages passed in, as DNF would.
 
@@ -844,32 +870,9 @@ class Solver:
                     solvables.append(self.mapping.get_solvable(unit.pk, repo))
                 passthrough[repo].add(unit.pk)
 
-        result_solvables = set()
         install_jobs = self._install_jobs(solvables)
-
         solver, raw_problems = self._solve(install_jobs, focus_installed)
-        # The solver is simply ignoring the problems encountered and proceeds associating
-        # any new solvables/units. This might be reported back to the user one day over
-        # the REST API. For now, log only "real" dependency issues (typically some variant
-        # of "can't find the package"
-        dependency_warnings = self._build_warnings(raw_problems)
-        if dependency_warnings:
-            logger.warning(
-                "Encountered problems solving dependencies, copy may be incomplete: {}".format(
-                    ", ".join(dependency_warnings)
-                )
-            )
-
-        transaction = solver.transaction()
-        if settings.SOLVER_DEBUG_LOGS:
-            write_solver_debug_data(solver, raw_problems, self.mapping, full=False)
-        result_solvables.update(set(transaction.newsolvables()))
-
-        solved_units = self.mapping.get_units_from_solvables(result_solvables)
-        for k in unit_repo_map.keys():
-            solved_units[k] |= passthrough[k]
-
-        return solved_units
+        return self._result(solver, raw_problems, passthrough)
 
 
 # Descriptions copied from the libsolv documentation
