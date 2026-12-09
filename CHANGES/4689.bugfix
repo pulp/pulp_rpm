@@ -1,0 +1,1 @@
+Fixed modulemd defaults linking to a `module(None)` dependency instead of their module.
