@@ -1,0 +1,1 @@
+Fix content copy for repository versions with NULL content_ids.
