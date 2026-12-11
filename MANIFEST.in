@@ -14,3 +14,4 @@ exclude AGENTS.md
 exclude CLAUDE.md
 exclude .gitleaks.toml
 exclude Makefile
+exclude ci_requirements.txt
