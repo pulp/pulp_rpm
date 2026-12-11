@@ -1,13 +1,9 @@
-from django.db import transaction
-from django.db.models import BooleanField
-from django.db.models.expressions import RawSQL
+from django.db import connection, transaction
 
 from pulpcore.plugin.models import Content, RepositoryVersion
-from pulpcore.plugin.util import get_domain_pk
 
 from pulp_rpm.app.depsolving import Solver
 from pulp_rpm.app.models import (
-    Modulemd,
     Package,
     PackageCategory,
     PackageEnvironment,
@@ -16,6 +12,38 @@ from pulp_rpm.app.models import (
     UpdateRecord,
 )
 from pulp_rpm.app.sql_utils import annotate_with_age, get_content_in_repoversion, safe_in
+
+# Fetch the selected advisories' tuples once (MATERIALIZED) before matching them, so the planner
+# cannot turn the match into a per-package nested loop on large repository versions.
+ADVISORY_PACKAGES_SQL = """
+WITH advisory_nevras AS MATERIALIZED (
+    SELECT DISTINCT ucp.name, ucp.epoch, ucp.version, ucp.release, ucp.arch
+    FROM rpm_updatecollection uc
+    JOIN rpm_updatecollectionpackage ucp ON ucp.update_collection_id = uc.pulp_id
+    WHERE uc.update_record_id = ANY(%s)
+)
+SELECT p.content_ptr_id
+FROM rpm_package p
+WHERE p.content_ptr_id IN (
+        SELECT unnest(content_ids) FROM core_repositoryversion WHERE pulp_id = %s
+    )
+  AND (p.name, p.epoch, p.version, p.release, p.arch) IN (SELECT * FROM advisory_nevras)
+"""
+
+ADVISORY_MODULES_SQL = """
+WITH advisory_nsvcas AS MATERIALIZED (
+    SELECT DISTINCT uc.module->>'name', uc.module->>'stream', uc.module->>'version',
+                    uc.module->>'context', uc.module->>'arch'
+    FROM rpm_updatecollection uc
+    WHERE uc.update_record_id = ANY(%s) AND uc.module IS NOT NULL
+)
+SELECT m.content_ptr_id
+FROM rpm_modulemd m
+WHERE m.content_ptr_id IN (
+        SELECT unnest(content_ids) FROM core_repositoryversion WHERE pulp_id = %s
+    )
+  AND (m.name, m.stream, m.version, m.context, m.arch) IN (SELECT * FROM advisory_nsvcas)
+"""
 
 
 def find_children_of_content(content, src_repo_version):
@@ -35,70 +63,24 @@ def find_children_of_content(content, src_repo_version):
     packageenvironment_ids = content.filter(pulp_type=PackageEnvironment.get_pulp_type()).only("pk")
     packagegroup_ids = content.filter(pulp_type=PackageGroup.get_pulp_type()).only("pk")
 
-    # Content in the source repository version
-    package_ids = get_content_in_repoversion(
-        src_repo_version, pulp_type=Package.get_pulp_type()
-    ).only("pk")
-    module_ids = get_content_in_repoversion(
-        src_repo_version, pulp_type=Modulemd.get_pulp_type()
-    ).only("pk")
-
     # pulp_type is required alongside pk: django-lifecycle (BaseModel) needs it per instance to
     # evaluate its hooks, and omitting it here would trigger a refresh_from_db() per row instead.
     advisories = UpdateRecord.objects.filter(pk__in=advisory_ids).only("pk", "pulp_type")
-    packages = Package.objects.filter(pk__in=package_ids)
     packagecategories = PackageCategory.objects.filter(pk__in=packagecategory_ids)
     packageenvironments = PackageEnvironment.objects.filter(pk__in=packageenvironment_ids)
     packagegroups = PackageGroup.objects.filter(pk__in=packagegroup_ids).only(
         "pk", "packages", "pulp_type"
     )
-    modules = Modulemd.objects.filter(pk__in=module_ids)
 
     children = set()
 
     # --- Advisories: resolve the packages and modules they reference ---
-    domain_pk = get_domain_pk()
-    for advisory in advisories.iterator():
-        package_nevras = advisory.get_pkglist()
-        if package_nevras:
-            # Uses a single unnest()-zipped array comparison (avoid param blow)
-            names, epochs, versions, releases, arches = zip(*package_nevras)
-            matching_packages = (
-                packages.filter(pulp_domain=domain_pk)
-                .annotate(
-                    _nevra_match=RawSQL(
-                        '("rpm_package"."name", "rpm_package"."epoch", "rpm_package"."version", '
-                        '"rpm_package"."release", "rpm_package"."arch") IN '
-                        "(SELECT * FROM unnest(%s::text[], %s::text[], %s::text[], "
-                        "%s::text[], %s::text[]))",
-                        (list(names), list(epochs), list(versions), list(releases), list(arches)),
-                        output_field=BooleanField(),
-                    )
-                )
-                .filter(_nevra_match=True)
-            )
-            children.update(matching_packages.values_list("pk", flat=True))
-
-        module_nsvcas = advisory.get_module_list()
-        if module_nsvcas:
-            # Uses a single unnest()-zipped array comparison (avoid param blow)
-            names, streams, versions, contexts, arches = zip(*module_nsvcas)
-            matching_modules = (
-                modules.filter(pulp_domain=domain_pk)
-                .annotate(
-                    _nsvca_match=RawSQL(
-                        '("rpm_modulemd"."name", "rpm_modulemd"."stream", '
-                        '"rpm_modulemd"."version", "rpm_modulemd"."context", '
-                        '"rpm_modulemd"."arch") IN '
-                        "(SELECT * FROM unnest(%s::text[], %s::text[], %s::text[], "
-                        "%s::text[], %s::text[]))",
-                        (list(names), list(streams), list(versions), list(contexts), list(arches)),
-                        output_field=BooleanField(),
-                    )
-                )
-                .filter(_nsvca_match=True)
-            )
-            children.update(matching_modules.values_list("pk", flat=True))
+    advisory_pks = list(advisories.values_list("pk", flat=True))
+    with connection.cursor() as cursor:
+        cursor.execute(ADVISORY_PACKAGES_SQL, [advisory_pks, src_repo_version.pk])
+        children.update(row[0] for row in cursor)
+        cursor.execute(ADVISORY_MODULES_SQL, [advisory_pks, src_repo_version.pk])
+        children.update(row[0] for row in cursor)
 
     # --- PackageCategories & PackageEnvironments: resolve the PackageGroups they reference ---
     # (must go before the PackageGroups section below, which needs the full group set)

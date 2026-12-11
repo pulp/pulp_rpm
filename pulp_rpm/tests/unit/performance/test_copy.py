@@ -218,18 +218,12 @@ class TestCopyContentBase:
         SMALL_COUNT = 20
         SCALE_FACTOR = 10
         LARGE_COUNT = SMALL_COUNT * SCALE_FACTOR
-        IGNORE_PATHS = [
-            IgnoreFromPath(
-                pattern=r"advisory\.py:\d+ in (get_pkglist|get_module_list)",
-                reason="needs further investigation",
-            ),
-        ]
 
         small = self.call_copy_workflow(SMALL_COUNT, profile_name)
         large = self.call_copy_workflow(LARGE_COUNT, profile_name)
         save_artifact(small.recorder.summary_text(include_sql=True), suffix="small")
 
-        not_ignored = make_not_ignored_filter(IGNORE_PATHS)
+        not_ignored = make_not_ignored_filter()
         small_queries = small.recorder.get_queries(not_ignored)
         large_queries = large.recorder.get_queries(not_ignored)
         offenders = detect_n1(small_queries, large_queries)
