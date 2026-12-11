@@ -1,49 +1,46 @@
+from contextlib import contextmanager
+
 from django.db import connection, transaction
+from django.db.models import Exists, OuterRef
+from django.db.models.fields.json import KeyTextTransform
 
 from pulpcore.plugin.models import Content, RepositoryVersion
+from pulpcore.plugin.util import get_domain_pk
 
 from pulp_rpm.app.depsolving import Solver
 from pulp_rpm.app.models import (
+    Modulemd,
     Package,
     PackageCategory,
     PackageEnvironment,
     PackageGroup,
     RpmRepository,
+    UpdateCollection,
+    UpdateCollectionPackage,
     UpdateRecord,
 )
 from pulp_rpm.app.sql_utils import annotate_with_age, get_content_in_repoversion, safe_in
 
-# Fetch the selected advisories' tuples once (MATERIALIZED) before matching them, so the planner
-# cannot turn the match into a per-package nested loop on large repository versions.
-ADVISORY_PACKAGES_SQL = """
-WITH advisory_nevras AS MATERIALIZED (
-    SELECT DISTINCT ucp.name, ucp.epoch, ucp.version, ucp.release, ucp.arch
-    FROM rpm_updatecollection uc
-    JOIN rpm_updatecollectionpackage ucp ON ucp.update_collection_id = uc.pulp_id
-    WHERE uc.update_record_id = ANY(%s)
-)
-SELECT p.content_ptr_id
-FROM rpm_package p
-WHERE p.content_ptr_id IN (
-        SELECT unnest(content_ids) FROM core_repositoryversion WHERE pulp_id = %s
-    )
-  AND (p.name, p.epoch, p.version, p.release, p.arch) IN (SELECT * FROM advisory_nevras)
-"""
 
-ADVISORY_MODULES_SQL = """
-WITH advisory_nsvcas AS MATERIALIZED (
-    SELECT DISTINCT uc.module->>'name', uc.module->>'stream', uc.module->>'version',
-                    uc.module->>'context', uc.module->>'arch'
-    FROM rpm_updatecollection uc
-    WHERE uc.update_record_id = ANY(%s) AND uc.module IS NOT NULL
-)
-SELECT m.content_ptr_id
-FROM rpm_modulemd m
-WHERE m.content_ptr_id IN (
-        SELECT unnest(content_ids) FROM core_repositoryversion WHERE pulp_id = %s
-    )
-  AND (m.name, m.stream, m.version, m.context, m.arch) IN (SELECT * FROM advisory_nsvcas)
-"""
+@contextmanager
+def _hash_join_only():
+    """Force hash or merge joins for the child-detection queries.
+
+    PostgreSQL estimates the advisory subquery from the repository-version content array at a
+    handful of rows, so a nested-loop plan looks cheap even when the collection rows number in
+    the millions; that plan degrades to a quadratic scan. With nested loops disabled the planner
+    must use a hash or merge join, both linear in their inputs and spilled to disk once they
+    exceed `work_mem`.
+    """
+    with connection.cursor() as cursor:
+        cursor.execute("SHOW enable_nestloop")
+        previous = cursor.fetchone()[0]
+        cursor.execute("SELECT set_config('enable_nestloop', 'off', false)")
+    try:
+        yield
+    finally:
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT set_config('enable_nestloop', %s, false)", [previous])
 
 
 def find_children_of_content(content, src_repo_version):
@@ -63,24 +60,68 @@ def find_children_of_content(content, src_repo_version):
     packageenvironment_ids = content.filter(pulp_type=PackageEnvironment.get_pulp_type()).only("pk")
     packagegroup_ids = content.filter(pulp_type=PackageGroup.get_pulp_type()).only("pk")
 
+    # Content in the source repository version
+    package_ids = get_content_in_repoversion(
+        src_repo_version, pulp_type=Package.get_pulp_type()
+    ).only("pk")
+    module_ids = get_content_in_repoversion(
+        src_repo_version, pulp_type=Modulemd.get_pulp_type()
+    ).only("pk")
+
     # pulp_type is required alongside pk: django-lifecycle (BaseModel) needs it per instance to
     # evaluate its hooks, and omitting it here would trigger a refresh_from_db() per row instead.
     advisories = UpdateRecord.objects.filter(pk__in=advisory_ids).only("pk", "pulp_type")
+    packages = Package.objects.filter(pk__in=package_ids)
     packagecategories = PackageCategory.objects.filter(pk__in=packagecategory_ids)
     packageenvironments = PackageEnvironment.objects.filter(pk__in=packageenvironment_ids)
     packagegroups = PackageGroup.objects.filter(pk__in=packagegroup_ids).only(
         "pk", "packages", "pulp_type"
     )
+    modules = Modulemd.objects.filter(pk__in=module_ids)
 
     children = set()
 
     # --- Advisories: resolve the packages and modules they reference ---
-    advisory_pks = list(advisories.values_list("pk", flat=True))
-    with connection.cursor() as cursor:
-        cursor.execute(ADVISORY_PACKAGES_SQL, [advisory_pks, src_repo_version.pk])
-        children.update(row[0] for row in cursor)
-        cursor.execute(ADVISORY_MODULES_SQL, [advisory_pks, src_repo_version.pk])
-        children.update(row[0] for row in cursor)
+    domain_pk = get_domain_pk()
+    advisory_packages = UpdateCollectionPackage.objects.filter(
+        update_collection__update_record__in=advisories,
+        name=OuterRef("name"),
+        epoch=OuterRef("epoch"),
+        version=OuterRef("version"),
+        release=OuterRef("release"),
+        arch=OuterRef("arch"),
+    )
+    advisory_modules = (
+        UpdateCollection.objects.filter(
+            update_record__in=advisories,
+            module__isnull=False,
+        )
+        .annotate(
+            module_name=KeyTextTransform("name", "module"),
+            module_stream=KeyTextTransform("stream", "module"),
+            module_version=KeyTextTransform("version", "module"),
+            module_context=KeyTextTransform("context", "module"),
+            module_arch=KeyTextTransform("arch", "module"),
+        )
+        .filter(
+            module_name=OuterRef("name"),
+            module_stream=OuterRef("stream"),
+            module_version=OuterRef("version"),
+            module_context=OuterRef("context"),
+            module_arch=OuterRef("arch"),
+        )
+    )
+    with _hash_join_only():
+        children.update(
+            packages.filter(pulp_domain=domain_pk)
+            .filter(Exists(advisory_packages))
+            .values_list("pk", flat=True)
+        )
+        children.update(
+            modules.filter(pulp_domain=domain_pk)
+            .filter(Exists(advisory_modules))
+            .values_list("pk", flat=True)
+        )
 
     # --- PackageCategories & PackageEnvironments: resolve the PackageGroups they reference ---
     # (must go before the PackageGroups section below, which needs the full group set)
