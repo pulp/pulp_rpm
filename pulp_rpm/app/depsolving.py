@@ -472,7 +472,7 @@ def module_defaults_unit_to_solvable(solv_repo, unit):
     # a module default has no arch, use 'noarch'
     solvable.arch = "noarch"
 
-    name = unit.get("name")
+    name = unit.get("module")
     stream = unit.get("stream")
 
     solvable.name = "module-default:{}".format(name)
