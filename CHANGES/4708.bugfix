@@ -1,0 +1,1 @@
+Sped up dependency-solving copies from repositories with modules: module artifacts are now looked up in the provides index instead of by scanning every package in the pool, and the index is no longer rebuilt after every module.
