@@ -1,6 +1,8 @@
-from django.db import transaction
-from django.db.models import BooleanField
-from django.db.models.expressions import RawSQL
+from contextlib import contextmanager
+
+from django.db import connection, transaction
+from django.db.models import Exists, OuterRef
+from django.db.models.fields.json import KeyTextTransform
 
 from pulpcore.plugin.models import Content, RepositoryVersion
 from pulpcore.plugin.util import get_domain_pk
@@ -13,9 +15,32 @@ from pulp_rpm.app.models import (
     PackageEnvironment,
     PackageGroup,
     RpmRepository,
+    UpdateCollection,
+    UpdateCollectionPackage,
     UpdateRecord,
 )
 from pulp_rpm.app.sql_utils import annotate_with_age, get_content_in_repoversion, safe_in
+
+
+@contextmanager
+def _hash_join_only():
+    """Force hash or merge joins for the child-detection queries.
+
+    PostgreSQL estimates the advisory subquery from the repository-version content array at a
+    handful of rows, so a nested-loop plan looks cheap even when the collection rows number in
+    the millions; that plan degrades to a quadratic scan. With nested loops disabled the planner
+    must use a hash or merge join, both linear in their inputs and spilled to disk once they
+    exceed `work_mem`.
+    """
+    with connection.cursor() as cursor:
+        cursor.execute("SHOW enable_nestloop")
+        previous = cursor.fetchone()[0]
+        cursor.execute("SELECT set_config('enable_nestloop', 'off', false)")
+    try:
+        yield
+    finally:
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT set_config('enable_nestloop', %s, false)", [previous])
 
 
 def find_children_of_content(content, src_repo_version):
@@ -58,47 +83,45 @@ def find_children_of_content(content, src_repo_version):
 
     # --- Advisories: resolve the packages and modules they reference ---
     domain_pk = get_domain_pk()
-    for advisory in advisories.iterator():
-        package_nevras = advisory.get_pkglist()
-        if package_nevras:
-            # Uses a single unnest()-zipped array comparison (avoid param blow)
-            names, epochs, versions, releases, arches = zip(*package_nevras)
-            matching_packages = (
-                packages.filter(pulp_domain=domain_pk)
-                .annotate(
-                    _nevra_match=RawSQL(
-                        '("rpm_package"."name", "rpm_package"."epoch", "rpm_package"."version", '
-                        '"rpm_package"."release", "rpm_package"."arch") IN '
-                        "(SELECT * FROM unnest(%s::text[], %s::text[], %s::text[], "
-                        "%s::text[], %s::text[]))",
-                        (list(names), list(epochs), list(versions), list(releases), list(arches)),
-                        output_field=BooleanField(),
-                    )
-                )
-                .filter(_nevra_match=True)
-            )
-            children.update(matching_packages.values_list("pk", flat=True))
-
-        module_nsvcas = advisory.get_module_list()
-        if module_nsvcas:
-            # Uses a single unnest()-zipped array comparison (avoid param blow)
-            names, streams, versions, contexts, arches = zip(*module_nsvcas)
-            matching_modules = (
-                modules.filter(pulp_domain=domain_pk)
-                .annotate(
-                    _nsvca_match=RawSQL(
-                        '("rpm_modulemd"."name", "rpm_modulemd"."stream", '
-                        '"rpm_modulemd"."version", "rpm_modulemd"."context", '
-                        '"rpm_modulemd"."arch") IN '
-                        "(SELECT * FROM unnest(%s::text[], %s::text[], %s::text[], "
-                        "%s::text[], %s::text[]))",
-                        (list(names), list(streams), list(versions), list(contexts), list(arches)),
-                        output_field=BooleanField(),
-                    )
-                )
-                .filter(_nsvca_match=True)
-            )
-            children.update(matching_modules.values_list("pk", flat=True))
+    advisory_packages = UpdateCollectionPackage.objects.filter(
+        update_collection__update_record__in=advisories,
+        name=OuterRef("name"),
+        epoch=OuterRef("epoch"),
+        version=OuterRef("version"),
+        release=OuterRef("release"),
+        arch=OuterRef("arch"),
+    )
+    advisory_modules = (
+        UpdateCollection.objects.filter(
+            update_record__in=advisories,
+            module__isnull=False,
+        )
+        .annotate(
+            module_name=KeyTextTransform("name", "module"),
+            module_stream=KeyTextTransform("stream", "module"),
+            module_version=KeyTextTransform("version", "module"),
+            module_context=KeyTextTransform("context", "module"),
+            module_arch=KeyTextTransform("arch", "module"),
+        )
+        .filter(
+            module_name=OuterRef("name"),
+            module_stream=OuterRef("stream"),
+            module_version=OuterRef("version"),
+            module_context=OuterRef("context"),
+            module_arch=OuterRef("arch"),
+        )
+    )
+    with _hash_join_only():
+        children.update(
+            packages.filter(pulp_domain=domain_pk)
+            .filter(Exists(advisory_packages))
+            .values_list("pk", flat=True)
+        )
+        children.update(
+            modules.filter(pulp_domain=domain_pk)
+            .filter(Exists(advisory_modules))
+            .values_list("pk", flat=True)
+        )
 
     # --- PackageCategories & PackageEnvironments: resolve the PackageGroups they reference ---
     # (must go before the PackageGroups section below, which needs the full group set)
