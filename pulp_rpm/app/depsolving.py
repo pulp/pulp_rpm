@@ -674,15 +674,19 @@ class Solver:
             "pk"
         )
 
-        nonmodular_rpms = models.Package.objects.filter(
-            pk__in=package_ids, is_modular=False
-        ).values(*RPM_FIELDS)
+        nonmodular_rpms = (
+            models.Package.objects.filter(pk__in=package_ids, is_modular=False)
+            .order_by("pk")
+            .values(*RPM_FIELDS)
+        )
 
         for rpm in nonmodular_rpms.iterator(chunk_size=5000):
             self._add_unit_to_solver(rpm_to_solvable, rpm, repo, libsolv_repo_name)
 
-        modular_rpms = models.Package.objects.filter(pk__in=package_ids, is_modular=True).values(
-            *RPM_FIELDS
+        modular_rpms = (
+            models.Package.objects.filter(pk__in=package_ids, is_modular=True)
+            .order_by("pk")
+            .values(*RPM_FIELDS)
         )
 
         for rpm in modular_rpms.iterator(chunk_size=5000):
@@ -694,7 +698,9 @@ class Solver:
             "pk"
         )
 
-        modules = models.Modulemd.objects.filter(pk__in=module_ids).values(*MODULE_FIELDS)
+        modules = (
+            models.Modulemd.objects.filter(pk__in=module_ids).order_by("pk").values(*MODULE_FIELDS)
+        )
 
         has_modules = False
         for module in modules.iterator(chunk_size=5000):
@@ -710,9 +716,11 @@ class Solver:
             pulp_type=models.ModulemdDefaults.get_pulp_type()
         ).only("pk")
 
-        modulemd_defaults = models.ModulemdDefaults.objects.filter(
-            pk__in=module_defaults_ids
-        ).values(*MODULE_DEFAULTS_FIELDS)
+        modulemd_defaults = (
+            models.ModulemdDefaults.objects.filter(pk__in=module_defaults_ids)
+            .order_by("pk")
+            .values(*MODULE_DEFAULTS_FIELDS)
+        )
 
         provides_indexed = has_modules
         for module_default in modulemd_defaults.iterator(chunk_size=5000):

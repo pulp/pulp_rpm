@@ -3,6 +3,7 @@ from unittest import mock
 import pytest
 
 from pulp_rpm.app.depsolving import Solver
+from pulp_rpm.app.models import Package
 from pulp_rpm.app.tasks.copy import _content_to_copy
 from pulp_rpm.tests.unit.utils.content_factory import RepoContentFactory
 
@@ -29,3 +30,21 @@ def test_repeated_version_loads_once():
 
     assert first == second
     assert len(solver.mapping.get_repo(second).solvables) == loaded
+
+
+@pytest.mark.django_db
+def test_load_order_is_pk_sorted(monkeypatch):
+    with RepoContentFactory(repo_name="order-source") as repo:
+        repo.add_packages(["b", "a", "c"])
+    original_filter = Package.objects.filter
+
+    def reversed_filter(*args, **kwargs):
+        return original_filter(*args, **kwargs).order_by("-pk")
+
+    monkeypatch.setattr(Package.objects, "filter", reversed_filter)
+    solver = Solver()
+    repo_name = solver.load_source_repo(repo.version)
+
+    loaded = [solvable.name for solvable in solver.mapping.get_repo(repo_name).solvables]
+
+    assert loaded == ["b", "a", "c"]
