@@ -263,6 +263,9 @@ def rpm_dependency_conversion(solvable, unit, attr_name, dependency_key=None):
 def module_to_solvable(solv_repo, unit):
     """Convert a Pulp Module in dict representation to a libsolv solvable.
 
+    The pool's provides index (pool.createwhatprovides()) must be current for the RPMs that the
+    module's artifacts refer to; Solver._load_from_version() builds it before converting modules.
+
     Args:
         solv_repo (solv.Repo): The repository the unit is being added into
         unit (pulp_rpm.plugins.models.Model): The unit being converted
@@ -321,11 +324,13 @@ def module_to_solvable(solv_repo, unit):
         # $n.$a = $evr
         rel = pool.rel2id(name_id, arch_id, solv.REL_ARCH)
         rel = pool.rel2id(rel, evr_id, solv.REL_EQ)
-        selection = pool.matchdepid(
-            rel, solv.SOLVABLE_NAME | solv.SOLVABLE_ARCH | solv.SOLVABLE_EVR, solv.SOLVABLE_PROVIDES
-        )
-
-        for rpm_solvable in selection.solvables():
+        # Same match as pool.matchdepid(rel, ..., SOLVABLE_PROVIDES), which scans the provides of
+        # every solvable in the pool once per artifact: take the candidates from the provides
+        # index (every solvable with a provide named $n; the index already leaves out source,
+        # bad-arch and disabled solvables, as matchdepid does) and apply the same provides match.
+        for rpm_solvable in pool.whatprovides(name_id):
+            if not rpm_solvable.matchesdep(solv.SOLVABLE_PROVIDES, rel):
+                continue
             # Make the artifact require this module
             rpm_solvable.add_deparray(solv.SOLVABLE_REQUIRES, module_solvable.nsvca_rel)
             # Provide: modular-package()
@@ -356,7 +361,6 @@ def module_to_solvable(solv_repo, unit):
         module_artifacts_conversion(pool, solvable, artifact_name, artifact_evr, artifact_arch)
 
     module_dependencies_conversion(pool, solvable, unit.get("dependencies", []))
-    pool.createwhatprovides()  # TODO: It would be great to do this less often
 
     return solvable
 
@@ -698,8 +702,12 @@ class Solver:
 
         has_modules = False
         for module in modules.iterator(chunk_size=5000):
+            if not has_modules:
+                # module_to_solvable() looks its artifacts up with pool.whatprovides(), so index
+                # the packages loaded so far once, before the first module is converted.
+                self._create_whatprovides()
+                has_modules = True
             self._add_unit_to_solver(module_to_solvable, module, repo, libsolv_repo_name)
-            has_modules = True
 
         if has_modules:
             self._create_whatprovides()
