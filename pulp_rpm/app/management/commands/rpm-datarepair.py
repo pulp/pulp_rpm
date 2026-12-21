@@ -45,6 +45,8 @@ class Command(BaseCommand):
             self.repair_4073(dry_run)
         elif issue == "4458":
             self.repair_4458(dry_run)
+        elif issue == "4710":
+            self.repair_4710(dry_run)
         else:
             raise CommandError(_("Unknown issue: '{}'").format(issue))
 
@@ -225,3 +227,56 @@ class Command(BaseCommand):
         if batch:
             process_batch()
         self.stdout.write(f"Updated {update_count} packages")
+
+    def repair_4710(self, dry_run):
+        """Perform data repair for issue #4710."""
+
+        update_count = 0
+        batch = []
+        batch_msgs = []
+        bad_packages = Package.objects.annotate(
+            computed_filename=Concat(
+                F("name"),
+                Value("-"),
+                F("version"),
+                Value("-"),
+                F("release"),
+                Value("."),
+                F("arch"),
+                Value(".rpm"),
+            )
+        ).exclude(location_href=F("computed_filename"))
+
+        def add_to_batch(pkg):
+            original_location_href = pkg.location_href
+            pkg.location_href = pkg.filename
+            batch.append(pkg)
+            batch_msgs.append(
+                UPDATE_MSG.format(
+                    old_location_href=original_location_href, new_location_href=pkg.location_href
+                )
+            )
+
+        def process_batch():
+            nonlocal update_count, batch, batch_msgs
+            if not dry_run:
+                Package.objects.bulk_update(batch, fields=["location_href"])
+            for msg in batch_msgs:
+                print(msg)
+            update_count += len(batch)
+            batch.clear()
+            batch_msgs.clear()
+
+        UPDATE_MSG = "Update {old_location_href!r} to {new_location_href!r}"
+        for pkg in bad_packages.iterator():
+            cas = pkg.contentartifact_set
+            if cas.count() == 1 and cas.first().relative_path == pkg.filename:
+                add_to_batch(pkg)
+                if len(batch) > 500:
+                    process_batch()
+
+        if batch:
+            process_batch()
+
+        verb = "Would update" if dry_run else "Updated"
+        print(f"{verb} {update_count} records")

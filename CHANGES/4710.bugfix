@@ -1,0 +1,1 @@
+Fixed RPM package `location_href` values that didn't match the `ContentArtifact.relative_path` values preventing downloaded artifacts not associated to their content artifacts.
